@@ -218,6 +218,17 @@ fun MainAppScaffold(
             selectedTab = targetTab
         }
     }
+    LaunchedEffect(selectedTab) {
+        when (selectedTab) {
+            0 -> callLogViewModel.refreshData()
+            1 -> whitelistViewModel.loadData()
+            2 -> {
+                privacyViewModel.syncPreferencesFromStorage()
+                privacyViewModel.refreshScan()
+            }
+            3 -> settingsViewModel.loadSettings()
+        }
+    }
     val haptic = LocalHapticFeedback.current
 
     val tabs = listOf(

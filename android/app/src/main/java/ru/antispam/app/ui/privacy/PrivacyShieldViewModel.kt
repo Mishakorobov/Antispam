@@ -28,6 +28,8 @@ import ru.antispam.app.privacy.CallForwardingAuditor
 import ru.antispam.app.privacy.CellularSecurityAuditor
 import ru.antispam.app.privacy.CertificateGuardManager
 import ru.antispam.app.privacy.GeoTriangulationAuditor
+import ru.antispam.app.privacy.MessengerCallGuardManager
+import ru.antispam.app.privacy.MessengerGuardMode
 import ru.antispam.app.privacy.NotificationListenerAuditor
 import ru.antispam.app.privacy.PrivacyCategory
 import ru.antispam.app.privacy.PrivacyRiskLevel
@@ -80,10 +82,16 @@ data class PrivacyShieldUiState(
     val isSpeakerphoneOn: Boolean = false,
     val speakerphoneWarning: String? = null,
     val isVaultEnabled: Boolean = false,
+    val isVaultExcludeTrusted: Boolean = true,
     val isVaultUnlocked: Boolean = false,
     val vaultCalls: List<VaultCallRecordEntity> = emptyList(),
     val isVipModeActive: Boolean = false,
     val isBlockForeignPlus7Active: Boolean = false,
+    val isMessengerGuardEnabled: Boolean = true,
+    val messengerGuardMode: MessengerGuardMode = MessengerGuardMode.BLOCK_UNKNOWN,
+    val isMessengerNotifAccessGranted: Boolean = false,
+    val isMessengerA11yAccessGranted: Boolean = false,
+    val hasContactsPermission: Boolean = true,
     val pendingRevokePkg: String? = null,
     val pendingRevokeAppName: String? = null,
     val revocationSuccessMessage: String? = null,
@@ -139,8 +147,14 @@ class PrivacyShieldViewModel(application: Application) : AndroidViewModel(applic
             isMicGuardEnabled = prefs.getBoolean(KEY_MIC_GUARD_ENABLED, true),
             isJammerAutoEnabled = prefs.getBoolean(KEY_JAMMER_AUTO_ENABLED, true),
             isVaultEnabled = PrivateCallLogVaultManager.isVaultEnabled(application),
+            isVaultExcludeTrusted = PrivateCallLogVaultManager.isExcludeTrustedEnabled(application),
             isVipModeActive = VipModeManager.isVipModeActive(application),
             isBlockForeignPlus7Active = ru.antispam.app.util.KazakhstanBlockManager.isBlockForeignPlus7Active(application),
+            isMessengerGuardEnabled = MessengerCallGuardManager.isGuardEnabled(application),
+            messengerGuardMode = MessengerCallGuardManager.getGuardMode(application),
+            isMessengerNotifAccessGranted = MessengerCallGuardManager.isNotificationAccessEnabled(application),
+            isMessengerA11yAccessGranted = MessengerCallGuardManager.isAccessibilityAccessEnabled(application),
+            hasContactsPermission = ru.antispam.app.util.ContactLookupHelper.hasContactsPermission(application),
             isClipboardGuardEnabled = prefs.getBoolean(ClipboardGuardManager.KEY_CLIPBOARD_GUARD_ENABLED, true),
             shreddedOtpCount = ClipboardGuardManager.getShreddedOtpCount(application),
             isLinkSanitizerEnabled = ClipboardGuardManager.isLinkSanitizerEnabled(application),
@@ -215,6 +229,56 @@ class PrivacyShieldViewModel(application: Application) : AndroidViewModel(applic
         refreshScan()
     }
 
+    /**
+     * Reloads toggleable privacy preferences from SharedPreferences and managers
+     * so changes triggered by 1-click protection presets or notifications reflect immediately.
+     */
+    fun syncPreferencesFromStorage() {
+        val app = getApplication<Application>()
+        val micGuardEnabled = prefs.getBoolean(KEY_MIC_GUARD_ENABLED, true)
+        val jammerAutoEnabled = prefs.getBoolean(KEY_JAMMER_AUTO_ENABLED, true)
+        val vaultEnabled = PrivateCallLogVaultManager.isVaultEnabled(app)
+        val vaultExcludeTrusted = PrivateCallLogVaultManager.isExcludeTrustedEnabled(app)
+        val vipModeActive = VipModeManager.isVipModeActive(app)
+        val blockForeignPlus7 = ru.antispam.app.util.KazakhstanBlockManager.isBlockForeignPlus7Active(app)
+        val messengerGuardEnabled = MessengerCallGuardManager.isGuardEnabled(app)
+        val messengerGuardMode = MessengerCallGuardManager.getGuardMode(app)
+        val messengerNotifGranted = MessengerCallGuardManager.isNotificationAccessEnabled(app)
+        val messengerA11yGranted = MessengerCallGuardManager.isAccessibilityAccessEnabled(app)
+        val hasContacts = ru.antispam.app.util.ContactLookupHelper.hasContactsPermission(app)
+        val clipboardGuardEnabled = prefs.getBoolean(ClipboardGuardManager.KEY_CLIPBOARD_GUARD_ENABLED, true)
+        val shreddedOtpCount = ClipboardGuardManager.getShreddedOtpCount(app)
+        val linkSanitizerEnabled = ClipboardGuardManager.isLinkSanitizerEnabled(app)
+        val sanitizedLinksCount = ClipboardGuardManager.getSanitizedLinksCount(app)
+        val vpnRoutingConfigured = prefs.getBoolean(VpnMaskingHelper.KEY_VPN_ROUTING_CONFIGURED, false)
+
+        _uiState.update { state ->
+            val updated = state.copy(
+                isMicGuardEnabled = micGuardEnabled,
+                isJammerAutoEnabled = jammerAutoEnabled,
+                isVaultEnabled = vaultEnabled,
+                isVaultExcludeTrusted = vaultExcludeTrusted,
+                isVipModeActive = vipModeActive,
+                isBlockForeignPlus7Active = blockForeignPlus7,
+                isMessengerGuardEnabled = messengerGuardEnabled,
+                messengerGuardMode = messengerGuardMode,
+                isMessengerNotifAccessGranted = messengerNotifGranted,
+                isMessengerA11yAccessGranted = messengerA11yGranted,
+                hasContactsPermission = hasContacts,
+                isClipboardGuardEnabled = clipboardGuardEnabled,
+                shreddedOtpCount = shreddedOtpCount,
+                isLinkSanitizerEnabled = linkSanitizerEnabled,
+                sanitizedLinksCount = sanitizedLinksCount,
+                isVpnRoutingConfigured = vpnRoutingConfigured
+            )
+            if (state.securityScoreReport != null) {
+                updated.copy(securityScoreReport = rebuildScoreReport(updated))
+            } else {
+                updated
+            }
+        }
+    }
+
     private var lastScanTimeMs = 0L
     private var scanJob: kotlinx.coroutines.Job? = null
 
@@ -231,6 +295,7 @@ class PrivacyShieldViewModel(application: Application) : AndroidViewModel(applic
             scanJob?.cancel()
         }
         lastScanTimeMs = now
+        syncPreferencesFromStorage()
         _uiState.update { it.copy(isScanning = true) }
         scanJob = viewModelScope.launch(Dispatchers.IO) {
             val apps = PrivacyScannerHelper.scanInstalledApps(getApplication())
@@ -331,7 +396,13 @@ class PrivacyShieldViewModel(application: Application) : AndroidViewModel(applic
                     adIdProfile = adProfile,
                     callForwardingReport = forwardingReport,
                     cellularSecurityReport = cellularReport,
-                    securityScoreReport = scoreReport
+                    securityScoreReport = scoreReport,
+                    isMessengerNotifAccessGranted = MessengerCallGuardManager.isNotificationAccessEnabled(getApplication()),
+                    isMessengerA11yAccessGranted = MessengerCallGuardManager.isAccessibilityAccessEnabled(getApplication()),
+                    hasContactsPermission = ru.antispam.app.util.ContactLookupHelper.hasContactsPermission(getApplication()),
+                    isMessengerGuardEnabled = MessengerCallGuardManager.isGuardEnabled(getApplication()),
+                    messengerGuardMode = MessengerCallGuardManager.getGuardMode(getApplication()),
+                    isVaultExcludeTrusted = PrivateCallLogVaultManager.isExcludeTrustedEnabled(getApplication())
                 )
             }
         }
@@ -436,6 +507,7 @@ class PrivacyShieldViewModel(application: Application) : AndroidViewModel(applic
      * resolved the targeted system setting while in system settings.
      */
     fun onAppResumed() {
+        syncPreferencesFromStorage()
         val plan = _uiState.value.remediationPlan
         if (_uiState.value.isWizardBottomSheetVisible && plan != null) {
             val step = plan.guidedSteps.getOrNull(_uiState.value.currentRemediationStepIndex)
@@ -678,6 +750,29 @@ class PrivacyShieldViewModel(application: Application) : AndroidViewModel(applic
     fun toggleCallVault(enabled: Boolean) {
         PrivateCallLogVaultManager.setVaultEnabled(getApplication(), enabled)
         _uiState.update { it.copy(isVaultEnabled = enabled) }
+    }
+
+    fun toggleVaultExcludeTrusted(exclude: Boolean) {
+        PrivateCallLogVaultManager.setExcludeTrustedEnabled(getApplication(), exclude)
+        _uiState.update { it.copy(isVaultExcludeTrusted = exclude) }
+    }
+
+    fun toggleMessengerGuard(enabled: Boolean) {
+        MessengerCallGuardManager.setGuardEnabled(getApplication(), enabled)
+        _uiState.update { it.copy(isMessengerGuardEnabled = enabled) }
+    }
+
+    fun setMessengerGuardMode(mode: MessengerGuardMode) {
+        MessengerCallGuardManager.setGuardMode(getApplication(), mode)
+        _uiState.update { it.copy(messengerGuardMode = mode) }
+    }
+
+    fun openMessengerNotificationAccess() {
+        MessengerCallGuardManager.openNotificationAccessSettings(getApplication())
+    }
+
+    fun openMessengerAccessibilityAccess() {
+        MessengerCallGuardManager.openAccessibilitySettings(getApplication())
     }
 
     fun unlockVault() {

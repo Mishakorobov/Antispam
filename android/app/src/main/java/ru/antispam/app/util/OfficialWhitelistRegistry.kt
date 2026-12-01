@@ -112,6 +112,11 @@ object OfficialWhitelistRegistry {
         }
     }
 
+    fun isEmergencyNumber(normalizedNumber: Long): Boolean {
+        val emergencyGroup = defaultGroups.firstOrNull { it.groupKey == "EMERGENCY" } ?: return false
+        return emergencyGroup.ranges.any { range -> normalizedNumber in range.start..range.end }
+    }
+
     /**
      * Pure helper for unit testing against explicit enabled group keys.
      */

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/messenger_accessibility_description"
+    android:notificationTimeout="120"
+    android:packageNames="ru.oneme.app,ru.vk.max,com.vkontakte.android,com.vk.im,org.telegram.messenger,org.telegram.messenger.web,org.thunderdog.challegram,tw.nekomimi.nekogram,com.whatsapp,com.whatsapp.w4b,com.viber.voip,ru.ok.android,ru.yandex.telemost,com.imo.android.imoim,org.thoughtcrime.securesms" />

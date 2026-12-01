@@ -65,6 +65,7 @@ object PrivacyScannerHelper {
 
     // Known surveillance superapps and telemetry SDKs that harvest call events
     val KNOWN_SUPERAPPS = setOf(
+        "ru.oneme.app",
         "ru.vk.max",
         "ru.vk.store",
         "com.vkontakte.android"

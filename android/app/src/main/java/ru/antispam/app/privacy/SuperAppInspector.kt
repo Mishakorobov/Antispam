@@ -40,6 +40,7 @@ object SuperAppInspector {
      * Known commercial surveillance superapps and telemetry SDKs.
      */
     val KNOWN_SURVEILLANCE_SUPERAPPS = setOf(
+        "ru.oneme.app",
         "ru.vk.max",
         "com.vkontakte.android",
         "ru.vk.store",

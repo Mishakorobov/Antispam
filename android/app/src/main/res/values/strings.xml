@@ -3,4 +3,5 @@
     <string name="app_name">AntiSpam Shield: Блокировка спама и защита от прослушки</string>
     <string name="app_name_full">AntiSpam Shield: Блокировка спама и защита от прослушки</string>
     <string name="app_name_short">AntiSpam Shield</string>
+    <string name="messenger_accessibility_description">Локальная защита от мошеннических звонков в мессенджерах (MAX, Telegram, WhatsApp, Viber): автоматически нажимает «Отклонить» на экране входящего звонка от заблокированных или неизвестных аккаунтов. Работает только внутри перечисленных мессенджеров и не собирает личные данные.</string>
 </resources>

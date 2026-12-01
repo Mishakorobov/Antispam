@@ -78,6 +78,32 @@ class CallLogViewModel(application: Application) : AndroidViewModel(application)
         private val NON_CANCELLING_REASONS = setOf("SILENCED_DELIVERY", "SILENCED_VIP_MODE")
         private val DATABASE_CANCELLING_REASONS = setOf("SPAM_POOL")
 
+        internal fun selectAuditRecordsForCallLogRow(
+            rawNumber: String,
+            normalizedNumber: Long?,
+            isHiddenEntry: Boolean,
+            auditRecordsByNumber: Map<Long, List<BlockedCallRecordEntity>>
+        ): List<BlockedCallRecordEntity> {
+            val nonMessengerForNumber: (Long) -> List<BlockedCallRecordEntity> = { key ->
+                auditRecordsByNumber[key].orEmpty().filter { it.blockReason != "MESSENGER_BLOCKED" }
+            }
+            if (normalizedNumber != null) {
+                return nonMessengerForNumber(normalizedNumber)
+            }
+            val zeroBucket = nonMessengerForNumber(0L)
+            if (isHiddenEntry) {
+                return zeroBucket.filter { it.blockReason == "BLOCKED_HIDDEN_NUMBER" }
+            }
+            val trimmedRaw = rawNumber.trim()
+            if (trimmedRaw.isEmpty()) return emptyList()
+            val prettyRaw = PhoneNormalizer.formatPretty(trimmedRaw)
+            return zeroBucket.filter {
+                it.blockReason != "BLOCKED_HIDDEN_NUMBER" &&
+                    (it.formattedNumber.equals(trimmedRaw, ignoreCase = true) ||
+                        it.formattedNumber.equals(prettyRaw, ignoreCase = true))
+            }
+        }
+
         internal fun resolveCallCancellationStatus(
             callType: Int,
             blockReasonColumn: Int,
@@ -156,8 +182,12 @@ class CallLogViewModel(application: Application) : AndroidViewModel(application)
             val isDelivery = DeliveryModeManager.isDeliveryModeActive(context)
             val remainingMin = DeliveryModeManager.getRemainingMinutes(context)
 
-            // 4. Load call log and correlate with Room
-            val items = loadCallLogItems(auditRecordsByNumber = db.blockedCallRecordDao().getRecentBlockedCalls(limit = 200).groupBy { it.phoneNumber })
+            // 4. Load call log and correlate with Room (excluding VoIP messenger blocks from cellular log matching)
+            val cellularAuditByNumber = db.blockedCallRecordDao()
+                .getRecentBlockedCalls(limit = 200)
+                .filter { it.blockReason != "MESSENGER_BLOCKED" }
+                .groupBy { it.phoneNumber }
+            val items = loadCallLogItems(auditRecordsByNumber = cellularAuditByNumber)
 
             _uiState.update {
                 it.copy(
@@ -187,6 +217,7 @@ class CallLogViewModel(application: Application) : AndroidViewModel(application)
         try {
             val projection = arrayOf(
                 CallLog.Calls.NUMBER,
+                CallLog.Calls.NUMBER_PRESENTATION,
                 CallLog.Calls.DATE,
                 CallLog.Calls.DURATION,
                 CallLog.Calls.TYPE,
@@ -212,6 +243,7 @@ class CallLogViewModel(application: Application) : AndroidViewModel(application)
 
             cursor?.use {
                 val numIdx = it.getColumnIndex(CallLog.Calls.NUMBER)
+                val numPresIdx = it.getColumnIndex(CallLog.Calls.NUMBER_PRESENTATION)
                 val dateIdx = it.getColumnIndex(CallLog.Calls.DATE)
                 val durIdx = it.getColumnIndex(CallLog.Calls.DURATION)
                 val typeIdx = it.getColumnIndex(CallLog.Calls.TYPE)
@@ -219,17 +251,29 @@ class CallLogViewModel(application: Application) : AndroidViewModel(application)
                 val screeningCompIdx = it.getColumnIndex(CallLog.Calls.CALL_SCREENING_COMPONENT_NAME)
 
                 while (it.moveToNext() && result.size < 50) {
-                    val rawNum = if (numIdx >= 0) it.getString(numIdx) ?: continue else continue
+                    val rawNum = if (numIdx >= 0) it.getString(numIdx).orEmpty() else ""
+                    val numberPresentation = if (numPresIdx >= 0) it.getInt(numPresIdx) else CallLog.Calls.PRESENTATION_ALLOWED
                     val timestamp = if (dateIdx >= 0) it.getLong(dateIdx) else 0L
                     val duration = if (durIdx >= 0) it.getInt(durIdx) else 0
                     val callType = if (typeIdx >= 0) it.getInt(typeIdx) else CallLog.Calls.INCOMING_TYPE
                     val blockReasonCol = if (blockReasonIdx >= 0) it.getInt(blockReasonIdx) else 0
                     val screeningComp = if (screeningCompIdx >= 0) it.getString(screeningCompIdx) else null
 
-                    val normalized = PhoneNormalizer.normalize(rawNum)
+                    val isHiddenEntry = (numberPresentation > 0 && numberPresentation != CallLog.Calls.PRESENTATION_ALLOWED) ||
+                        PhoneNormalizer.isHiddenNumberToken(rawNum)
+                    val normalized = if (isHiddenEntry) {
+                        null
+                    } else {
+                        PhoneNormalizer.normalize(rawNum) ?: PhoneNormalizer.normalizeShortCode(rawNum)
+                    }
                     val pool = if (normalized != null) db.blockedPoolDao().getPoolForNumber(normalized) else null
                     val isWhitelisted = if (normalized != null) db.localWhitelistDao().isWhitelisted(normalized) else false
-                    val auditList = if (normalized != null) auditRecordsByNumber[normalized].orEmpty() else emptyList()
+                    val auditList = selectAuditRecordsForCallLogRow(
+                        rawNumber = rawNum,
+                        normalizedNumber = normalized,
+                        isHiddenEntry = isHiddenEntry,
+                        auditRecordsByNumber = auditRecordsByNumber
+                    )
 
                     val status = resolveCallCancellationStatus(
                         callType = callType,
@@ -252,7 +296,7 @@ class CallLogViewModel(application: Application) : AndroidViewModel(application)
                         CallUiItem(
                             rawNumber = rawNum,
                             normalizedNumber = normalized,
-                            formattedNumber = formatNumberPretty(rawNum),
+                            formattedNumber = if (isHiddenEntry) "Скрытый номер" else formatNumberPretty(rawNum),
                             dateFormatted = timeFormat.format(Date(timestamp)),
                             durationSeconds = duration,
                             callType = callType,

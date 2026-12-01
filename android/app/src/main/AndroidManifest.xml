@@ -82,6 +82,31 @@
                 android:value="Cellular call privacy monitoring: registers AudioRecordingCallback and speakerphone audio device state during calls without capturing microphone audio." />
         </service>
 
+        <!-- Messenger Call Guard: intercepts VoIP call notifications (MAX, Telegram, WhatsApp, Viber) & 2FA pushes -->
+        <service
+            android:name=".privacy.MessengerCallGuardService"
+            android:exported="true"
+            android:label="AntiSpam: Защита звонков в мессенджерах"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- Optional Messenger Fullscreen Call Auto-Reject Accessibility Guard (scoped strictly to messenger packages) -->
+        <service
+            android:name=".privacy.MessengerAccessibilityGuardService"
+            android:exported="true"
+            android:label="AntiSpam: Автосброс в мессенджерах"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/messenger_accessibility_config" />
+        </service>
+
         <!-- Phase 6.5: Quick Settings Tile for Delivery Mode ("Жду курьера") -->
         <service
             android:name=".service.DeliveryTileService"

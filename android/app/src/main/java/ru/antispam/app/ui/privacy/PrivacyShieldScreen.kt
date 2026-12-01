@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ru.antispam.app.data.local.entity.VaultCallRecordEntity
 import ru.antispam.app.privacy.AppPrivacyRisk
+import ru.antispam.app.privacy.MessengerGuardMode
 import ru.antispam.app.privacy.PrivacyCategory
 import ru.antispam.app.privacy.PrivacyRiskLevel
 import ru.antispam.app.privacy.VpnClientFormat
@@ -451,9 +452,16 @@ fun PrivacyShieldScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = if (state.isVipModeActive) "Активен: тихий режим для неизвестных номеров" else "Ночной купол: тишина от номеров не из книги",
+                            text = if (state.isVipModeActive && !state.hasContactsPermission)
+                                "⚠️ Нет доступа к контактам — включите разрешение, чтобы не пропустить спам"
+                            else if (state.isVipModeActive)
+                                "Активен: сбрасывать номера не из контактов"
+                            else
+                                "Сбрасывать любые вызовы от номеров не из книги",
                             fontSize = 13.sp,
-                            color = if (state.isVipModeActive) ApplePurple else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            color = if (state.isVipModeActive && !state.hasContactsPermission) AppleOrange
+                            else if (state.isVipModeActive) ApplePurple
+                            else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                         )
                     }
 
@@ -527,6 +535,160 @@ fun PrivacyShieldScreen(
                             checkedTrackColor = AppleBlue
                         )
                     )
+                }
+
+                AppleHairlineDivider()
+
+                // Messenger Call Guard (MAX, Telegram, WhatsApp, Viber, VK)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (state.isMessengerGuardEnabled) AppleBlue.copy(alpha = 0.15f)
+                                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.15f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Notifications,
+                                contentDescription = "Messenger Guard",
+                                tint = if (state.isMessengerGuardEnabled) AppleBlue else MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(16.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Звонки в мессенджерах",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (state.isMessengerGuardEnabled)
+                                    "MAX, Telegram, WhatsApp, Viber: ${state.messengerGuardMode.title}"
+                                else
+                                    "Защита от мошенников в мессенджерах отключена",
+                                fontSize = 13.sp,
+                                color = if (state.isMessengerGuardEnabled) AppleBlue else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            )
+                        }
+
+                        Switch(
+                            checked = state.isMessengerGuardEnabled,
+                            onCheckedChange = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                viewModel.toggleMessengerGuard(it)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = AppleBlue
+                            )
+                        )
+                    }
+
+                    if (state.isMessengerGuardEnabled) {
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // Mode selector pills
+                        MessengerGuardMode.entries.forEach { mode ->
+                            val selected = state.messengerGuardMode == mode
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 3.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        if (selected) AppleBlue.copy(alpha = 0.12f)
+                                        else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.04f)
+                                    )
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        viewModel.setMessengerGuardMode(mode)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = mode.title,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) AppleBlue else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = mode.subtitle,
+                                        fontSize = 11.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                                        lineHeight = 14.sp
+                                    )
+                                }
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = "Выбрано",
+                                        tint = AppleBlue,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        if (state.messengerGuardMode == MessengerGuardMode.BLOCK_UNKNOWN && !state.hasContactsPermission) {
+                            Text(
+                                text = "⚠️ Нет доступа к «Контактам»: активен безопасный режим «Спам-база и самозванцы», чтобы не отклонять близких.",
+                                fontSize = 11.5.sp,
+                                color = AppleOrange,
+                                lineHeight = 15.sp,
+                                modifier = Modifier.padding(bottom = 6.dp)
+                            )
+                        }
+
+                        // Permission status & quick setup buttons
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { viewModel.openMessengerNotificationAccess() },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(
+                                    text = if (state.isMessengerNotifAccessGranted) "✅ Уведомления: ВКЛ" else "⚠️ Вкл. уведомления",
+                                    fontSize = 12.sp,
+                                    color = if (state.isMessengerNotifAccessGranted) AppleMintGreen else AppleOrange,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.openMessengerAccessibilityAccess() },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(
+                                    text = if (state.isMessengerA11yAccessGranted) "✅ Автосброс: ВКЛ" else "Автосброс экрана",
+                                    fontSize = 12.sp,
+                                    color = if (state.isMessengerA11yAccessGranted) AppleMintGreen else AppleBlue,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
                 }
 
                 AppleHairlineDivider()
@@ -1047,6 +1209,39 @@ fun PrivacyShieldScreen(
                             checkedTrackColor = ApplePurple
                         )
                     )
+                }
+
+                if (state.isVaultEnabled) {
+                    AppleHairlineDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Не скрывать контакты и белый список",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Доверенные контакты и отклонённый спам остаются в обычном журнале",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = state.isVaultExcludeTrusted,
+                            onCheckedChange = { viewModel.toggleVaultExcludeTrusted(it) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = ApplePurple
+                            )
+                        )
+                    }
                 }
 
                 if (state.isVaultEnabled && state.vaultCalls.isNotEmpty()) {

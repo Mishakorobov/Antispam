@@ -149,4 +149,59 @@ class PrivateCallLogVaultTest {
         assertTrue(scrubbedFlag.get())
         assertEquals(3, scrubAttempts.get())
     }
+
+    @Test
+    fun testShouldSkipVaultForCall_ProtectsTrustedAndRejectedSpam() {
+        // Trusted contacts and whitelists are skipped by default
+        assertTrue(
+            PrivateCallLogVaultManager.shouldSkipVaultForCall(
+                excludeTrusted = true,
+                isContact = true,
+                isLocalWhitelisted = false,
+                isOfficialWhitelisted = false,
+                wasBlockedAsSpam = false
+            )
+        )
+        assertTrue(
+            PrivateCallLogVaultManager.shouldSkipVaultForCall(
+                excludeTrusted = true,
+                isContact = false,
+                isLocalWhitelisted = true,
+                isOfficialWhitelisted = false,
+                wasBlockedAsSpam = false
+            )
+        )
+        // Rejected spam calls NEVER move into Vault even if excludeTrusted is false
+        assertTrue(
+            PrivateCallLogVaultManager.shouldSkipVaultForCall(
+                excludeTrusted = false,
+                isContact = false,
+                isLocalWhitelisted = false,
+                isOfficialWhitelisted = false,
+                wasBlockedAsSpam = true
+            )
+        )
+        // Unknown completed call IS archived in Vault
+        assertFalse(
+            PrivateCallLogVaultManager.shouldSkipVaultForCall(
+                excludeTrusted = true,
+                isContact = false,
+                isLocalWhitelisted = false,
+                isOfficialWhitelisted = false,
+                wasBlockedAsSpam = false
+            )
+        )
+    }
+
+    @Test
+    fun testComputeScrubMinDateMs_AccountsForLongCallDuration() {
+        val callStartMs = 1_700_000_000_000L
+        val durationSeconds = 600 // 10-minute call
+        val callEndMs = callStartMs + durationSeconds * 1000L
+
+        val minDate = PrivateCallLogVaultManager.computeScrubMinDateMs(callEndMs, durationSeconds)
+        // Must be <= callStartMs (CallLog.Calls.DATE is call start time)
+        assertTrue(minDate <= callStartMs)
+        assertEquals(callStartMs - 120_000L, minDate)
+    }
 }

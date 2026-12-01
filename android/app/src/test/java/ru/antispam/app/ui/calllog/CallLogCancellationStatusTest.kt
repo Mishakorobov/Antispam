@@ -144,4 +144,97 @@ class CallLogCancellationStatusTest {
         assertFalse(status.isCancelledByDatabase)
         assertEquals("SPOOFED_CALLER_ID", status.cancelReasonCode)
     }
+
+    @Test
+    fun testHiddenAndBlockedVipModeAreMarkedCancelledByApp() {
+        val now = 1_700_000_000_000L
+        val hiddenAudit = BlockedCallRecordEntity(
+            phoneNumber = 0L,
+            formattedNumber = "Скрытый номер",
+            operatorName = "Без определителя",
+            category = "HIDDEN",
+            blockReason = "BLOCKED_HIDDEN_NUMBER",
+            timestamp = now - 200L
+        )
+        val hiddenStatus = CallLogViewModel.resolveCallCancellationStatus(
+            callType = CallLog.Calls.BLOCKED_TYPE,
+            blockReasonColumn = CallLog.Calls.BLOCK_REASON_CALL_SCREENING_SERVICE,
+            screeningComponent = "ru.antispam.app/.service.AntiSpamCallScreeningService",
+            appPackageName = "ru.antispam.app",
+            callTimestamp = now,
+            pool = null,
+            auditRecordsForNumber = listOf(hiddenAudit)
+        )
+        assertTrue(hiddenStatus.isCancelledByApp)
+        assertFalse(hiddenStatus.isCancelledByDatabase)
+        assertEquals("BLOCKED_HIDDEN_NUMBER", hiddenStatus.cancelReasonCode)
+
+        val vipAudit = BlockedCallRecordEntity(
+            phoneNumber = 79991112233L,
+            formattedNumber = "+7 (999) 111-22-33",
+            operatorName = "Режим «Только контакты»",
+            category = "VIP_MODE",
+            blockReason = "BLOCKED_VIP_MODE",
+            timestamp = now - 200L
+        )
+        val vipStatus = CallLogViewModel.resolveCallCancellationStatus(
+            callType = CallLog.Calls.BLOCKED_TYPE,
+            blockReasonColumn = CallLog.Calls.BLOCK_REASON_CALL_SCREENING_SERVICE,
+            screeningComponent = "ru.antispam.app/.service.AntiSpamCallScreeningService",
+            appPackageName = "ru.antispam.app",
+            callTimestamp = now,
+            pool = null,
+            auditRecordsForNumber = listOf(vipAudit)
+        )
+        assertTrue(vipStatus.isCancelledByApp)
+        assertFalse(vipStatus.isCancelledByDatabase)
+        assertEquals("BLOCKED_VIP_MODE", vipStatus.cancelReasonCode)
+    }
+
+    @Test
+    fun testAuditSelectionSeparatesMessengerHiddenAndInternationalZeroBucketRecords() {
+        val now = 1_700_000_000_000L
+        val messengerAudit = BlockedCallRecordEntity(
+            phoneNumber = 0L,
+            formattedNumber = "Соцфонд",
+            operatorName = "MAX",
+            category = "MESSENGER_CALL",
+            blockReason = "MESSENGER_BLOCKED",
+            timestamp = now - 100L
+        )
+        val hiddenAudit = BlockedCallRecordEntity(
+            phoneNumber = 0L,
+            formattedNumber = "Скрытый номер",
+            operatorName = "Без определителя",
+            category = "HIDDEN",
+            blockReason = "BLOCKED_HIDDEN_NUMBER",
+            timestamp = now - 200L
+        )
+        val foreignVipAudit = BlockedCallRecordEntity(
+            phoneNumber = 0L,
+            formattedNumber = "+442079460999",
+            operatorName = "Режим «Только контакты»",
+            category = "VIP_MODE",
+            blockReason = "BLOCKED_VIP_MODE",
+            timestamp = now - 300L
+        )
+
+        val bucket = mapOf(0L to listOf(messengerAudit, hiddenAudit, foreignVipAudit))
+
+        val hiddenMatches = CallLogViewModel.selectAuditRecordsForCallLogRow(
+            rawNumber = "-1",
+            normalizedNumber = null,
+            isHiddenEntry = true,
+            auditRecordsByNumber = bucket
+        )
+        assertEquals(listOf(hiddenAudit), hiddenMatches)
+
+        val internationalMatches = CallLogViewModel.selectAuditRecordsForCallLogRow(
+            rawNumber = "+442079460999",
+            normalizedNumber = null,
+            isHiddenEntry = false,
+            auditRecordsByNumber = bucket
+        )
+        assertEquals(listOf(foreignVipAudit), internationalMatches)
+    }
 }

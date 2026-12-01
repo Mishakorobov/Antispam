@@ -231,12 +231,18 @@ fun SettingsScreen(
                             isSelected = state.activePreset == preset,
                             onSelect = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                if (state.isFamilyLockEnabled) {
-                                    requestAuthAction("Смена профиля защиты") {
-                                        viewModel.applyProtectionPreset(preset)
-                                    }
-                                } else {
+                                val applyPresetAction = {
                                     viewModel.applyProtectionPreset(preset)
+                                    Toast.makeText(
+                                        context,
+                                        "Профиль «${preset.title}» применён",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                                if (state.isFamilyLockEnabled) {
+                                    requestAuthAction("Смена профиля защиты", applyPresetAction)
+                                } else {
+                                    applyPresetAction()
                                 }
                             }
                         )
@@ -244,6 +250,12 @@ fun SettingsScreen(
                             AppleHairlineDivider()
                         }
                     }
+                    AppleHairlineDivider()
+                    PresetModulesSummary(
+                        state = state,
+                        onOpenNotificationAccess = { viewModel.openMessengerNotificationAccess() },
+                        onOpenContactsSettings = { viewModel.openAppPermissionsSettings() }
+                    )
                 }
             }
 
@@ -366,6 +378,22 @@ fun SettingsScreen(
                                 }
                             } else {
                                 viewModel.setSetting("block_silent", it)
+                            }
+                        }
+                    )
+                    AppleHairlineDivider()
+                    SettingsSwitchRow(
+                        title = "Скрытые и анонимные номера",
+                        subtitle = "Отклонять звонки с «Неизвестный / Скрытый номер» (в режиме доставки приглушаются)",
+                        checked = state.blockHiddenNumbers,
+                        onCheckedChange = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (state.isFamilyLockEnabled && !it) {
+                                requestAuthAction("Отключение фильтра скрытых номеров") {
+                                    viewModel.setSetting("block_hidden_numbers", false)
+                                }
+                            } else {
+                                viewModel.setSetting("block_hidden_numbers", it)
                             }
                         }
                     )
@@ -722,6 +750,7 @@ private fun PresetRow(
         ProtectionPreset.BASIC_COMFORT -> AppleMintGreen to Icons.Rounded.Shield
         ProtectionPreset.ANTI_EAVESDROPPING -> AppleBlue to Icons.Rounded.Security
         ProtectionPreset.MAX_BUNKER -> Color(0xFF8E24AA) to Icons.Rounded.Lock
+        ProtectionPreset.ELDERLY_CARE -> AppleOrange to Icons.Rounded.Security
     }
 
     Row(
@@ -803,6 +832,128 @@ private fun PresetRow(
             contentDescription = null,
             tint = if (isSelected) accentColor else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.3f),
             modifier = Modifier.size(22.dp)
+        )
+    }
+}
+
+private data class PresetModuleStatus(
+    val label: String,
+    val enabled: Boolean,
+    val needsAccess: Boolean = false,
+    val onActionClick: (() -> Unit)? = null
+)
+
+@Composable
+private fun PresetModulesSummary(
+    state: SettingsUiState,
+    onOpenNotificationAccess: () -> Unit,
+    onOpenContactsSettings: () -> Unit
+) {
+    val modules = listOf(
+        PresetModuleStatus(
+            label = "Только контакты",
+            enabled = state.vipModeOnlyContacts,
+            needsAccess = state.vipModeOnlyContacts && !state.hasContactsPermission,
+            onActionClick = onOpenContactsSettings
+        ),
+        PresetModuleStatus(
+            label = "Мессенджеры",
+            enabled = state.messengerGuardEnabled,
+            needsAccess = state.messengerGuardEnabled && !state.isMessengerNotifAccessGranted,
+            onActionClick = onOpenNotificationAccess
+        ),
+        PresetModuleStatus("Анти-прослушка", state.micGuardEnabled || state.jammerAutoEnabled),
+        PresetModuleStatus("Шредер 2FA", state.clipboardGuardEnabled),
+        PresetModuleStatus("Сейф звонков", state.callVaultEnabled),
+        PresetModuleStatus("Жду курьера", state.deliveryModeActive),
+        PresetModuleStatus("Блок +7 6xx/7xx", state.blockForeignPlus7Active),
+        PresetModuleStatus("Post-Call окно", state.postCallEnabled)
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 12.dp, bottom = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Активные модули (синхронизировано с «Приватность» и «Журнал»):",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 11.5.sp,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+        )
+
+        modules.chunked(2).forEach { pair ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                pair.forEach { mod ->
+                    PresetModuleChip(
+                        label = mod.label,
+                        enabled = mod.enabled,
+                        needsAccess = mod.needsAccess,
+                        onClick = if (mod.needsAccess) mod.onActionClick else null,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (pair.size == 1) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PresetModuleChip(
+    label: String,
+    enabled: Boolean,
+    needsAccess: Boolean = false,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val bgColor = when {
+        enabled && needsAccess -> AppleOrange.copy(alpha = 0.16f)
+        enabled -> AppleMintGreen.copy(alpha = 0.14f)
+        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+    }
+    val contentColor = when {
+        enabled && needsAccess -> AppleOrange
+        enabled -> AppleMintGreen
+        else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+    }
+    val statusText = when {
+        enabled && needsAccess -> "ДОСТУП!"
+        enabled -> "ВКЛ"
+        else -> "ВЫКЛ"
+    }
+
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bgColor)
+            .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (enabled) FontWeight.SemiBold else FontWeight.Normal,
+            fontSize = 11.5.sp,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 0.9f else 0.55f),
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = statusText,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 10.sp,
+            color = contentColor
         )
     }
 }

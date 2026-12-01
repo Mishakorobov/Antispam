@@ -15,24 +15,43 @@ import kotlinx.coroutines.launch
 import ru.antispam.app.data.local.AppDatabase
 import ru.antispam.app.data.repository.SyncRepository
 import ru.antispam.app.data.repository.SyncResult
+import ru.antispam.app.privacy.ClipboardGuardManager
 import ru.antispam.app.privacy.FamilyLockManager
+import ru.antispam.app.privacy.MessengerCallGuardManager
+import ru.antispam.app.privacy.PrivateCallLogVaultManager
 import ru.antispam.app.privacy.ProtectionPresetManager
 import ru.antispam.app.privacy.model.ProtectionPreset
 import ru.antispam.app.service.ProtectionStatusNotificationManager
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
+import ru.antispam.app.util.ContactLookupHelper
+import ru.antispam.app.util.DeliveryModeManager
 import ru.antispam.app.util.ImportResult
+import ru.antispam.app.util.KazakhstanBlockManager
 import ru.antispam.app.util.OfflineShareHelper
 import ru.antispam.app.util.OemOnboardingHelper
 import ru.antispam.app.util.OemVendor
+import ru.antispam.app.util.VipModeManager
 import ru.antispam.app.worker.SyncPoolsWorker
 
 data class SettingsUiState(
     val blockSurveys: Boolean = true,
     val blockFinancial: Boolean = true,
     val blockSilentCalls: Boolean = true,
+    val blockHiddenNumbers: Boolean = true,
     val postCallEnabled: Boolean = true,
     val postCallThresholdSeconds: Int = 30, // < 30 seconds
+    val micGuardEnabled: Boolean = true,
+    val jammerAutoEnabled: Boolean = true,
+    val clipboardGuardEnabled: Boolean = true,
+    val callVaultEnabled: Boolean = false,
+    val deliveryModeActive: Boolean = false,
+    val blockForeignPlus7Active: Boolean = false,
+    val vipModeOnlyContacts: Boolean = false,
+    val messengerGuardEnabled: Boolean = true,
+    val hasContactsPermission: Boolean = true,
+    val isMessengerNotifAccessGranted: Boolean = false,
     val pendingReportsCount: Int = 0,
     val currentDatabaseVersion: Long = 0L,
     val isSyncing: Boolean = false,
@@ -51,7 +70,8 @@ data class SettingsUiState(
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
 
     private val db = AppDatabase.getInstance(application)
-    private val prefs = application.getSharedPreferences("antispam_settings", Context.MODE_PRIVATE)
+    private val prefs = application.getSharedPreferences(ProtectionPresetManager.PREFS_SETTINGS, Context.MODE_PRIVATE)
+    private val privacyPrefs = application.getSharedPreferences(ProtectionPresetManager.PREFS_PRIVACY, Context.MODE_PRIVATE)
 
     private val _uiState = MutableStateFlow(SettingsUiState())
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
@@ -70,16 +90,38 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             val isIgnored = OemOnboardingHelper.isIgnoringBatteryOptimizations(getApplication())
             val isBannerDismissed = prefs.getBoolean("oem_banner_dismissed", false)
             val shouldShowBanner = !isBannerDismissed && !isIgnored
-            val isFamilyLock = FamilyLockManager.isFamilyLockEnabled(getApplication())
-            val isSecure = FamilyLockManager.isDeviceSecure(getApplication())
+            val app = getApplication<Application>()
+            val isFamilyLock = FamilyLockManager.isFamilyLockEnabled(app)
+            val isSecure = FamilyLockManager.isDeviceSecure(app)
+            val micGuard = privacyPrefs.getBoolean(ProtectionPresetManager.KEY_MIC_GUARD_ENABLED, true)
+            val jammerAuto = privacyPrefs.getBoolean(ProtectionPresetManager.KEY_JAMMER_AUTO_ENABLED, true)
+            val clipboardGuard = privacyPrefs.getBoolean(ClipboardGuardManager.KEY_CLIPBOARD_GUARD_ENABLED, true)
+            val callVault = PrivateCallLogVaultManager.isVaultEnabled(app)
+            val deliveryActive = DeliveryModeManager.isDeliveryModeActive(app)
+            val blockPlus7 = KazakhstanBlockManager.isBlockForeignPlus7Active(app)
+            val vipMode = VipModeManager.isVipModeActive(app)
+            val messengerGuard = MessengerCallGuardManager.isGuardEnabled(app)
+            val hasContacts = ContactLookupHelper.hasContactsPermission(app)
+            val notifGranted = MessengerCallGuardManager.isNotificationAccessEnabled(app)
 
             _uiState.update {
                 it.copy(
                     blockSurveys = prefs.getBoolean("block_surveys", true),
                     blockFinancial = prefs.getBoolean("block_financial", true),
                     blockSilentCalls = prefs.getBoolean("block_silent", true),
+                    blockHiddenNumbers = prefs.getBoolean("block_hidden_numbers", true),
                     postCallEnabled = prefs.getBoolean("post_call_enabled", true),
                     postCallThresholdSeconds = prefs.getInt("post_call_threshold", 30),
+                    micGuardEnabled = micGuard,
+                    jammerAutoEnabled = jammerAuto,
+                    clipboardGuardEnabled = clipboardGuard,
+                    callVaultEnabled = callVault,
+                    deliveryModeActive = deliveryActive,
+                    blockForeignPlus7Active = blockPlus7,
+                    vipModeOnlyContacts = vipMode,
+                    messengerGuardEnabled = messengerGuard,
+                    hasContactsPermission = hasContacts,
+                    isMessengerNotifAccessGranted = notifGranted,
                     pendingReportsCount = pendingCount,
                     currentDatabaseVersion = ver,
                     isSyncing = false,
@@ -89,7 +131,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     showOemBanner = shouldShowBanner,
                     isFamilyLockEnabled = isFamilyLock,
                     isDeviceSecure = isSecure,
-                    showStatusNotification = ProtectionStatusNotificationManager.isNotificationEnabled(getApplication())
+                    showStatusNotification = ProtectionStatusNotificationManager.isNotificationEnabled(app)
                 )
             }
         }
@@ -113,7 +155,28 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
      * Applies the chosen paranoia profile across settings and privacy shields in a single transaction.
      */
     fun applyProtectionPreset(preset: ProtectionPreset) {
-        ProtectionPresetManager.applyPreset(getApplication(), preset)
+        val app = getApplication<Application>()
+        ProtectionPresetManager.applyPreset(app, preset)
+        val config = preset.getConfiguration()
+        _uiState.update {
+            it.copy(
+                activePreset = preset,
+                blockSurveys = config.blockSurveys,
+                blockFinancial = config.blockFinancial,
+                blockSilentCalls = config.blockSilentCalls,
+                blockHiddenNumbers = config.blockHiddenNumbers,
+                postCallEnabled = config.postCallEnabled,
+                micGuardEnabled = config.micGuardEnabled,
+                jammerAutoEnabled = config.jammerAutoEnabled,
+                clipboardGuardEnabled = config.clipboardGuardEnabled,
+                callVaultEnabled = config.callVaultEnabled,
+                deliveryModeActive = config.deliveryModeActive,
+                blockForeignPlus7Active = config.blockForeignPlus7Active,
+                vipModeOnlyContacts = config.vipModeOnlyContacts,
+                messengerGuardEnabled = config.messengerGuardEnabled
+            )
+        }
+        ProtectionStatusNotificationManager.updateNotification(app)
         loadSettings()
     }
 
@@ -136,6 +199,21 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun setSetting(key: String, value: Boolean) {
         prefs.edit().putBoolean(key, value).apply()
         loadSettings()
+    }
+
+    fun openMessengerNotificationAccess() {
+        MessengerCallGuardManager.openNotificationAccessSettings(getApplication())
+    }
+
+    fun openAppPermissionsSettings() {
+        val app = getApplication<Application>()
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", app.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            app.startActivity(intent)
+        } catch (_: Exception) {}
     }
 
     fun triggerSyncNow() {

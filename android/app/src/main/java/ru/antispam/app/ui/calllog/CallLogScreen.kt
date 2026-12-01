@@ -272,6 +272,8 @@ private fun CallItemRow(
                         when (item.cancelReasonCode) {
                             "SPOOFED_CALLER_ID" -> "Отменён приложением • подмена номера"
                             "BLOCKED_FOREIGN_PLUS7" -> "Отменён приложением • зарубежный +7"
+                            "BLOCKED_HIDDEN_NUMBER" -> "Отменён приложением • скрытый номер"
+                            "BLOCKED_VIP_MODE" -> "Отменён приложением • только контакты"
                             else -> "Отменён приложением"
                         }
                     }
@@ -296,6 +298,8 @@ private fun CallItemRow(
                     "SILENT" -> "Автодозвон / Немой вызов"
                     "SPOOFING" -> "ЕПВВ Антифрод"
                     "FOREIGN_PLUS7" -> "Казахстан / зарубежный +7"
+                    "HIDDEN" -> "Скрытый / анонимный номер"
+                    "VIP_MODE" -> "Нет в контактах"
                     else -> "Спам-база"
                 }
                 val subtitleText = when {
@@ -333,8 +337,8 @@ private fun CallItemRow(
             )
         }
 
-        // Quick Actions
-        if (!item.isWhitelisted && (item.isCancelledByApp || !item.isBlockedPool)) {
+        // Quick Actions (only for entries with a callable/normalizable phone number)
+        if (item.normalizedNumber != null && !item.isWhitelisted && (item.isCancelledByApp || !item.isBlockedPool)) {
             Spacer(modifier = Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -449,10 +453,16 @@ private fun AuditRecordRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         val (icon, tint, desc) = when {
+            record.blockReason == "MESSENGER_BLOCKED" ->
+                Triple(Icons.Rounded.Block, AppleRed, "Отменён в мессенджере (${record.operatorName ?: "MAX / Telegram"})")
             record.blockReason == "SPOOFED_CALLER_ID" ->
                 Triple(Icons.Rounded.ReportProblem, AppleOrange, "Отменён • Подмена номера (ЕПВВ Антифрод)")
             record.blockReason == "BLOCKED_FOREIGN_PLUS7" ->
                 Triple(Icons.Rounded.Block, AppleRed, "Отменён • Зарубежный +7 (${record.operatorName ?: "Казахстан"})")
+            record.blockReason == "BLOCKED_HIDDEN_NUMBER" ->
+                Triple(Icons.Rounded.Block, AppleRed, "Отменён • Скрытый / анонимный номер")
+            record.blockReason == "BLOCKED_VIP_MODE" ->
+                Triple(Icons.Rounded.Block, AppleRed, "Отменён • Только контакты (нет в книге)")
             record.blockReason == "SILENCED_DELIVERY" ->
                 Triple(Icons.Rounded.Call, AppleBlue, "Тихий вызов (Режим ожидания доставки)")
             record.blockReason == "SILENCED_VIP_MODE" ->

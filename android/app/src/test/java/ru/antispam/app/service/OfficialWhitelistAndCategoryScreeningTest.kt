@@ -1,5 +1,6 @@
 package ru.antispam.app.service
 
+import android.telecom.TelecomManager
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -48,5 +49,37 @@ class OfficialWhitelistAndCategoryScreeningTest {
         assertFalse(PhoneStateReceiver.shouldTriggerPostCallForDuration(15, postCallEnabled = true, thresholdSeconds = 15))
         assertTrue(PhoneStateReceiver.shouldTriggerPostCallForDuration(29, postCallEnabled = true, thresholdSeconds = 30))
         assertFalse(PhoneStateReceiver.shouldTriggerPostCallForDuration(30, postCallEnabled = true, thresholdSeconds = 30))
+    }
+
+    @Test
+    fun testIsHiddenOrAnonymousCallerDetectsRestrictedUnknownAndSentinelStrings() {
+        // Non-allowed presentations must always trigger hidden/anonymous block
+        assertTrue(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("+79991234567", TelecomManager.PRESENTATION_RESTRICTED))
+        assertTrue(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("", TelecomManager.PRESENTATION_UNKNOWN))
+        assertTrue(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller(null, TelecomManager.PRESENTATION_PAYPHONE))
+        assertTrue(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("900", 5 /* PRESENTATION_UNAVAILABLE */))
+
+        // Sentinel / blank / anonymous strings even when presentation == ALLOWED
+        assertTrue(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller(null, TelecomManager.PRESENTATION_ALLOWED))
+        assertTrue(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("   ", TelecomManager.PRESENTATION_ALLOWED))
+        assertTrue(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("-1", TelecomManager.PRESENTATION_ALLOWED))
+        assertTrue(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("-2", TelecomManager.PRESENTATION_ALLOWED))
+        assertTrue(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("Private Number", TelecomManager.PRESENTATION_ALLOWED))
+        assertTrue(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("anonymous@anonymous.invalid", TelecomManager.PRESENTATION_ALLOWED))
+
+        // Valid dialable numbers and named SIP URIs must NOT be treated as hidden
+        assertFalse(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("+79991234567", TelecomManager.PRESENTATION_ALLOWED))
+        assertFalse(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("112", TelecomManager.PRESENTATION_ALLOWED))
+        assertFalse(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("900", TelecomManager.PRESENTATION_ALLOWED))
+        assertFalse(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("+442079460999", TelecomManager.PRESENTATION_ALLOWED))
+        assertFalse(AntiSpamCallScreeningService.isHiddenOrAnonymousCaller("courier@sip.company.ru", TelecomManager.PRESENTATION_ALLOWED))
+    }
+
+    @Test
+    fun testIsEmergencyNumberMatchesOnlyEmergencyCodes() {
+        assertTrue(OfficialWhitelistRegistry.isEmergencyNumber(70000000112L))
+        assertTrue(OfficialWhitelistRegistry.isEmergencyNumber(70000000103L))
+        assertFalse(OfficialWhitelistRegistry.isEmergencyNumber(70000000900L)) // Sberbank 900 must go through anti-spoof check
+        assertFalse(OfficialWhitelistRegistry.isEmergencyNumber(78001007010L)) // Gosuslugi must go through anti-spoof check
     }
 }

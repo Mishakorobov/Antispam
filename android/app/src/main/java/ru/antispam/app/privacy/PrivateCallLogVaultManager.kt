@@ -9,14 +9,18 @@ import android.provider.CallLog
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.antispam.app.data.local.AppDatabase
 import ru.antispam.app.data.local.entity.VaultCallRecordEntity
 import ru.antispam.app.util.ContactLookupHelper
+import ru.antispam.app.util.OfficialWhitelistRegistry
 import ru.antispam.app.util.PhoneNormalizer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * PrivateCallLogVaultManager: Incognito Call History Vault.
@@ -37,6 +41,7 @@ object PrivateCallLogVaultManager {
     private const val TAG = "CallLogVault"
     private const val PREFS_NAME = "antispam_privacy_prefs"
     private const val KEY_VAULT_ENABLED = "call_incognito_vault_enabled"
+    const val KEY_VAULT_EXCLUDE_TRUSTED = "vault_exclude_trusted"
 
     // Multi-stage retry delays for catching asynchronous system write
     val RETRY_DELAYS_MS = listOf(400L, 1000L, 2200L)
@@ -53,6 +58,30 @@ object PrivateCallLogVaultManager {
             .putBoolean(KEY_VAULT_ENABLED, enabled)
             .apply()
         Log.i(TAG, "Private Call Log Vault enabled = $enabled")
+    }
+
+    fun isExcludeTrustedEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VAULT_EXCLUDE_TRUSTED, true)
+    }
+
+    fun setExcludeTrustedEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VAULT_EXCLUDE_TRUSTED, enabled)
+            .apply()
+    }
+
+    internal fun shouldSkipVaultForCall(
+        excludeTrusted: Boolean,
+        isContact: Boolean,
+        isLocalWhitelisted: Boolean,
+        isOfficialWhitelisted: Boolean,
+        wasBlockedAsSpam: Boolean
+    ): Boolean {
+        if (wasBlockedAsSpam) return true
+        if (excludeTrusted && (isContact || isLocalWhitelisted || isOfficialWhitelisted)) return true
+        return false
     }
 
     /**
@@ -80,20 +109,67 @@ object PrivateCallLogVaultManager {
         return Pair(selection, args)
     }
 
+    internal fun computeScrubMinDateMs(endTimestampMs: Long, durationSeconds: Int): Long {
+        val callDurationMs = durationSeconds.coerceAtLeast(0) * 1000L
+        return endTimestampMs - callDurationMs - 120_000L
+    }
+
     /**
-     * Attempts a single deletion pass from CallLog.Calls.
-     * Returns the number of rows deleted.
+     * Attempts a single deletion pass from CallLog.Calls, preserving blocked spam entries
+     * and falling back to normalized number matching so formatted OEM strings are always caught.
      */
     fun executeScrubPass(
         contentResolver: ContentResolver,
         rawNumber: String,
         normalized: Long,
-        timestamp: Long
+        timestamp: Long,
+        durationSeconds: Int = 0
     ): Int {
         return try {
-            val minDate = timestamp - 120_000 // Within +/- 2 minutes
-            val (selection, args) = buildDeleteSelection(rawNumber, normalized, minDate)
-            val deleted = contentResolver.delete(CallLog.Calls.CONTENT_URI, selection, args)
+            val minDate = computeScrubMinDateMs(timestamp, durationSeconds)
+            val (baseSelection, baseArgs) = buildDeleteSelection(rawNumber, normalized, minDate)
+            val selectionWithType = "($baseSelection) AND ${CallLog.Calls.TYPE} != ${CallLog.Calls.BLOCKED_TYPE}"
+            var deleted = contentResolver.delete(CallLog.Calls.CONTENT_URI, selectionWithType, baseArgs)
+
+            // Fallback: scan recent rows in case OEM dialer stored formatting like "+7 (999) 123-45-67"
+            if (deleted == 0) {
+                val idsToDelete = mutableListOf<String>()
+                contentResolver.query(
+                    CallLog.Calls.CONTENT_URI,
+                    arrayOf(CallLog.Calls._ID, CallLog.Calls.NUMBER, CallLog.Calls.TYPE),
+                    "${CallLog.Calls.DATE} >= ?",
+                    arrayOf(minDate.toString()),
+                    "${CallLog.Calls.DATE} DESC"
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(CallLog.Calls._ID)
+                    val numIdx = cursor.getColumnIndex(CallLog.Calls.NUMBER)
+                    val typeIdx = cursor.getColumnIndex(CallLog.Calls.TYPE)
+                    var inspected = 0
+                    while (cursor.moveToNext() && inspected < 20) {
+                        inspected++
+                        val rowType = if (typeIdx >= 0) cursor.getInt(typeIdx) else 0
+                        if (rowType == CallLog.Calls.BLOCKED_TYPE) continue
+                        val rowNum = if (numIdx >= 0) cursor.getString(numIdx) else null
+                        val rowNorm = PhoneNormalizer.normalize(rowNum)
+                        if ((rowNorm != null && rowNorm == normalized) ||
+                            (!rowNum.isNullOrBlank() && rowNum.trim() == rawNumber.trim())
+                        ) {
+                            if (idIdx >= 0) {
+                                idsToDelete.add(cursor.getLong(idIdx).toString())
+                            }
+                        }
+                    }
+                }
+                if (idsToDelete.isNotEmpty()) {
+                    val idPlaceholders = idsToDelete.joinToString(",") { "?" }
+                    deleted = contentResolver.delete(
+                        CallLog.Calls.CONTENT_URI,
+                        "${CallLog.Calls._ID} IN ($idPlaceholders)",
+                        idsToDelete.toTypedArray()
+                    )
+                }
+            }
+
             if (deleted > 0) {
                 Log.i(TAG, "Scrubbed $deleted row(s) from CallLog for $rawNumber (norm: $normalized)")
             }
@@ -109,20 +185,33 @@ object PrivateCallLogVaultManager {
 
     /**
      * Archives a completed call into the private database vault
-     * and guarantees elimination of the race condition via ContentObserver & staged delayed sweeps.
+     * and awaits async CallLog scrubbing within the receiver window to prevent missed scrubs.
      */
     suspend fun archiveAndScrubCall(
         context: Context,
         rawNumber: String,
         isIncoming: Boolean,
         durationSeconds: Int,
-        timestamp: Long = System.currentTimeMillis()
+        timestamp: Long = System.currentTimeMillis(),
+        wasBlockedAsSpam: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
         if (!isVaultEnabled(context)) {
             return@withContext false
         }
 
         val normalized = PhoneNormalizer.normalize(rawNumber) ?: return@withContext false
+        val db = AppDatabase.getInstance(context)
+
+        val excludeTrusted = isExcludeTrustedEnabled(context)
+        val isContact = ContactLookupHelper.isContact(context.contentResolver, rawNumber, normalized)
+        val isLocalWhitelisted = db.localWhitelistDao().isWhitelisted(normalized)
+        val isOfficialWhitelisted = OfficialWhitelistRegistry.isWhitelistedByEnabledGroup(context, normalized)
+
+        if (shouldSkipVaultForCall(excludeTrusted, isContact, isLocalWhitelisted, isOfficialWhitelisted, wasBlockedAsSpam)) {
+            Log.i(TAG, "Skipping Vault archive/scrub for +$normalized (blocked=$wasBlockedAsSpam, contact=$isContact, whitelist=${isLocalWhitelisted || isOfficialWhitelisted})")
+            return@withContext false
+        }
+
         val contactName = ContactLookupHelper.getContactDisplayName(context.contentResolver, rawNumber, normalized)
 
         val callType = when {
@@ -132,11 +221,10 @@ object PrivateCallLogVaultManager {
         }
 
         // 1. Initial immediate scrub pass
-        val initialDeleted = executeScrubPass(context.contentResolver, rawNumber, normalized, timestamp)
+        val initialDeleted = executeScrubPass(context.contentResolver, rawNumber, normalized, timestamp, durationSeconds)
         val scrubbedInitial = initialDeleted > 0
 
         // 2. Insert into private Room database vault immediately
-        val db = AppDatabase.getInstance(context)
         val record = VaultCallRecordEntity(
             phoneNumber = normalized,
             formattedNumber = PhoneNormalizer.formatRussian(normalized),
@@ -150,22 +238,24 @@ object PrivateCallLogVaultManager {
         val recordId = db.privateCallLogDao().insertRecord(record)
         Log.i(TAG, "Call archived in vault (ID: $recordId, +$normalized, initialScrubbed=$scrubbedInitial)")
 
-        // 3. Launch race condition defense: ContentObserver + staged delayed sweeps
-        scheduleAntiRaceConditionSweeps(
-            context = context.applicationContext ?: context,
-            recordId = recordId,
-            rawNumber = rawNumber,
-            normalized = normalized,
-            timestamp = timestamp,
-            alreadyScrubbed = scrubbedInitial
-        )
+        // 3. Await race-condition scrub sweeps (completes early once scrubbed, or up to OBSERVER_TIMEOUT_MS)
+        if (!scrubbedInitial) {
+            awaitAntiRaceConditionSweeps(
+                context = context.applicationContext ?: context,
+                recordId = recordId,
+                rawNumber = rawNumber,
+                normalized = normalized,
+                timestamp = timestamp,
+                durationSeconds = durationSeconds,
+                alreadyScrubbed = false
+            )
+        }
 
         return@withContext true
     }
 
     /**
-     * Schedules a ContentObserver and multi-stage coroutine sweeps to guarantee
-     * late-arriving asynchronous CallLog entries are scrubbed even under high system load.
+     * Schedules a ContentObserver and multi-stage coroutine sweeps (non-suspending wrapper).
      */
     fun scheduleAntiRaceConditionSweeps(
         context: Context,
@@ -174,10 +264,35 @@ object PrivateCallLogVaultManager {
         normalized: Long,
         timestamp: Long,
         alreadyScrubbed: Boolean,
-        coroutineScope: CoroutineScope = CoroutineScope(Dispatchers.IO)
+        coroutineScope: CoroutineScope = CoroutineScope(Dispatchers.IO),
+        durationSeconds: Int = 0
     ) {
+        coroutineScope.launch {
+            awaitAntiRaceConditionSweeps(
+                context = context,
+                recordId = recordId,
+                rawNumber = rawNumber,
+                normalized = normalized,
+                timestamp = timestamp,
+                durationSeconds = durationSeconds,
+                alreadyScrubbed = alreadyScrubbed
+            )
+        }
+    }
+
+    private suspend fun awaitAntiRaceConditionSweeps(
+        context: Context,
+        recordId: Long,
+        rawNumber: String,
+        normalized: Long,
+        timestamp: Long,
+        durationSeconds: Int = 0,
+        alreadyScrubbed: Boolean
+    ) = coroutineScope {
         val scrubbedFlag = AtomicBoolean(alreadyScrubbed)
         val isObserverActive = AtomicBoolean(true)
+        val observerPassInFlight = AtomicBoolean(false)
+        val activeObserverJob = AtomicReference<Job?>(null)
 
         // A. Register short-lived ContentObserver (Layer 1)
         var observer: ContentObserver? = null
@@ -186,14 +301,21 @@ object PrivateCallLogVaultManager {
             observer = object : ContentObserver(handler) {
                 override fun onChange(selfChange: Boolean) {
                     super.onChange(selfChange)
-                    if (!isObserverActive.get()) return
-                    coroutineScope.launch {
-                        val deleted = executeScrubPass(context.contentResolver, rawNumber, normalized, timestamp)
-                        if (deleted > 0) {
-                            scrubbedFlag.set(true)
-                            updateRoomStatus(context, recordId, true)
+                    if (!isObserverActive.get() || scrubbedFlag.get()) return
+                    if (!observerPassInFlight.compareAndSet(false, true)) return
+                    activeObserverJob.set(
+                        launch(Dispatchers.IO) {
+                            try {
+                                val deleted = executeScrubPass(context.contentResolver, rawNumber, normalized, timestamp, durationSeconds)
+                                if (deleted > 0) {
+                                    scrubbedFlag.set(true)
+                                    updateRoomStatus(context, recordId, true)
+                                }
+                            } finally {
+                                observerPassInFlight.set(false)
+                            }
                         }
-                    }
+                    )
                 }
             }
             context.contentResolver.registerContentObserver(CallLog.Calls.CONTENT_URI, true, observer)
@@ -201,24 +323,34 @@ object PrivateCallLogVaultManager {
             Log.w(TAG, "Could not register ContentObserver: ${e.message}")
         }
 
-        // B. Staged delayed retry sweeps (Layer 2) & safe unregistering
-        coroutineScope.launch {
+        // B. Staged delayed retry sweeps (Layer 2) with early exit once scrubbed
+        try {
+            var elapsed = 0L
             for (delayMs in RETRY_DELAYS_MS) {
+                if (scrubbedFlag.get()) break
                 delay(delayMs)
-                val deleted = executeScrubPass(context.contentResolver, rawNumber, normalized, timestamp)
+                elapsed += delayMs
+                if (scrubbedFlag.get()) break
+                val deleted = executeScrubPass(context.contentResolver, rawNumber, normalized, timestamp, durationSeconds)
                 if (deleted > 0) {
                     scrubbedFlag.set(true)
                     updateRoomStatus(context, recordId, true)
+                    break
                 }
             }
 
-            // Keep ContentObserver active until OBSERVER_TIMEOUT_MS
-            val remainingTimeout = OBSERVER_TIMEOUT_MS - RETRY_DELAYS_MS.sum()
-            if (remainingTimeout > 0) {
-                delay(remainingTimeout)
+            if (!scrubbedFlag.get()) {
+                val remainingTimeout = OBSERVER_TIMEOUT_MS - elapsed
+                if (remainingTimeout > 0) {
+                    delay(remainingTimeout)
+                    val deleted = executeScrubPass(context.contentResolver, rawNumber, normalized, timestamp, durationSeconds)
+                    if (deleted > 0) {
+                        scrubbedFlag.set(true)
+                        updateRoomStatus(context, recordId, true)
+                    }
+                }
             }
-
-            // Cleanup ContentObserver
+        } finally {
             isObserverActive.set(false)
             observer?.let { obs ->
                 try {
@@ -227,6 +359,7 @@ object PrivateCallLogVaultManager {
                     Log.w(TAG, "Error unregistering ContentObserver: ${e.message}")
                 }
             }
+            activeObserverJob.get()?.join()
             Log.d(TAG, "Anti-race condition sweep cycle completed for record $recordId (Scrubbed: ${scrubbedFlag.get()})")
         }
     }

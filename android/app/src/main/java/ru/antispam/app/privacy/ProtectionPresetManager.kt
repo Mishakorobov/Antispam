@@ -5,6 +5,7 @@ import android.util.Log
 import ru.antispam.app.privacy.model.ProtectionPreset
 import ru.antispam.app.util.DeliveryModeManager
 import ru.antispam.app.util.KazakhstanBlockManager
+import ru.antispam.app.util.VipModeManager
 
 /**
  * ProtectionPresetManager: Orchestrator for 1-click paranoid protection presets.
@@ -21,6 +22,7 @@ object ProtectionPresetManager {
     const val KEY_BLOCK_SURVEYS = "block_surveys"
     const val KEY_BLOCK_FINANCIAL = "block_financial"
     const val KEY_BLOCK_SILENT = "block_silent"
+    const val KEY_BLOCK_HIDDEN = "block_hidden_numbers"
     const val KEY_POST_CALL_ENABLED = "post_call_enabled"
 
     const val KEY_MIC_GUARD_ENABLED = "mic_guard_enabled"
@@ -48,6 +50,7 @@ object ProtectionPresetManager {
             .putBoolean(KEY_BLOCK_SURVEYS, config.blockSurveys)
             .putBoolean(KEY_BLOCK_FINANCIAL, config.blockFinancial)
             .putBoolean(KEY_BLOCK_SILENT, config.blockSilentCalls)
+            .putBoolean(KEY_BLOCK_HIDDEN, config.blockHiddenNumbers)
             .putBoolean(KEY_POST_CALL_ENABLED, config.postCallEnabled)
             .apply()
 
@@ -57,7 +60,22 @@ object ProtectionPresetManager {
             .putBoolean(KEY_JAMMER_AUTO_ENABLED, config.jammerAutoEnabled)
             .putBoolean(ClipboardGuardManager.KEY_CLIPBOARD_GUARD_ENABLED, config.clipboardGuardEnabled)
             .putBoolean(KEY_VAULT_ENABLED, config.callVaultEnabled)
+            .putBoolean(MessengerCallGuardManager.KEY_MESSENGER_GUARD_ENABLED, config.messengerGuardEnabled)
             .apply()
+
+        try {
+            VipModeManager.setVipModeActive(context, config.vipModeOnlyContacts)
+            if (config.messengerGuardEnabled) {
+                val targetMessengerMode = if (config.vipModeOnlyContacts) {
+                    MessengerGuardMode.BLOCK_UNKNOWN
+                } else {
+                    MessengerGuardMode.BLOCK_SPAM_ONLY
+                }
+                MessengerCallGuardManager.setGuardMode(context, targetMessengerMode)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error updating VIP / messenger guard mode: ${e.message}")
+        }
 
         // 3. Coordinate background services safely
         try {

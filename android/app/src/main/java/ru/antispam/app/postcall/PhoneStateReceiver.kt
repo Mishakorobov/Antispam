@@ -26,6 +26,28 @@ class PhoneStateReceiver : BroadcastReceiver() {
         private const val KEY_OFFHOOK_START_TIME = "offhook_start_time"
         private const val KEY_IS_INCOMING = "is_incoming_call"
         private const val KEY_ACTIVE_NUMBER = "active_call_number"
+        private const val IDLE_DEDUP_WINDOW_MS = 2_500L
+
+        private val NON_BLOCKED_AUDIT_REASONS = setOf(
+            "SILENCED_DELIVERY",
+            "SILENCED_VIP_MODE",
+            "MESSENGER_BLOCKED"
+        )
+
+        private val idleDedupLock = Any()
+        @Volatile private var lastIdleNumber: String? = null
+        @Volatile private var lastIdleTimestampMs: Long = 0L
+
+        internal fun shouldSkipDuplicateIdle(number: String, nowMs: Long): Boolean {
+            synchronized(idleDedupLock) {
+                if (lastIdleNumber == number && (nowMs - lastIdleTimestampMs) <= IDLE_DEDUP_WINDOW_MS) {
+                    return true
+                }
+                lastIdleNumber = number
+                lastIdleTimestampMs = nowMs
+                return false
+            }
+        }
 
         internal fun shouldTriggerPostCallForDuration(
             durationSeconds: Int,
@@ -102,14 +124,15 @@ class PhoneStateReceiver : BroadcastReceiver() {
             TelephonyManager.EXTRA_STATE_IDLE -> {
                 // Phase 5: Stop Call Privacy Shield when conversation ends
                 ru.antispam.app.privacy.MicGuardService.stopGuard(context)
-                // Phase 12.1: Disarm Anti-Fraud Call+SMS monitor
-                ru.antispam.app.antifraud.AntiFraudCallSmsMonitor.stopActiveCallMonitoring()
+                // Phase 12.1: Disarm cellular Anti-Fraud Call+SMS monitor (preserve active messenger monitoring)
+                ru.antispam.app.antifraud.AntiFraudCallSmsMonitor.stopCellularCallMonitoring()
                 // Phase 13.2: Dismiss wearable emergency alerts
                 ru.antispam.app.service.WearableAlertManager.dismissAlert(context)
 
                 val offhookStartTime = statePrefs.getLong(KEY_OFFHOOK_START_TIME, 0L)
                 val wasIncoming = statePrefs.getBoolean(KEY_IS_INCOMING, false)
                 val number = statePrefs.getString(KEY_ACTIVE_NUMBER, null)
+                val hadActiveCall = !number.isNullOrBlank() || offhookStartTime > 0L || wasIncoming
 
                 val duration = if (offhookStartTime > 0L) {
                     ((System.currentTimeMillis() - offhookStartTime) / 1000).toInt().coerceAtLeast(0)
@@ -123,24 +146,56 @@ class PhoneStateReceiver : BroadcastReceiver() {
                     .remove(KEY_ACTIVE_NUMBER)
                     .apply()
 
-                if (!number.isNullOrBlank()) {
+                if (hadActiveCall) {
                     val pendingResult = goAsync()
                     CoroutineScope(Dispatchers.IO).launch {
                         try {
-                            // Phase 5.4: Archive to Incognito Vault and scrub from public CallLog if enabled
-                            ru.antispam.app.privacy.PrivateCallLogVaultManager.archiveAndScrubCall(
-                                context = context,
-                                rawNumber = number,
-                                isIncoming = wasIncoming,
-                                durationSeconds = duration
-                            )
+                            var resolvedNumber = number
+                            var resolvedIncoming = wasIncoming
+                            var resolvedDuration = duration
 
-                            if (wasIncoming) {
-                                Log.d(TAG, "Incoming call finished: $number (duration: $duration s)")
-                                checkAndTriggerPostCallSuspending(context, number, duration)
-                            } else {
-                                Log.d(TAG, "Outgoing call finished: $number. Checking auto-amnesty...")
-                                checkOutgoingCallAmnestySuspending(context, number)
+                            // Fallback for Android 10+ when EXTRA_INCOMING_NUMBER is omitted on outgoing/VoLTE calls
+                            if (resolvedNumber.isNullOrBlank()) {
+                                kotlinx.coroutines.delay(500L)
+                                val recent = resolveLatestRecentCall(context, offhookStartTime)
+                                if (recent != null) {
+                                    resolvedNumber = recent.first
+                                    resolvedIncoming = recent.second
+                                    if (resolvedDuration == 0) {
+                                        resolvedDuration = recent.third
+                                    }
+                                }
+                            }
+
+                            if (!resolvedNumber.isNullOrBlank() && !shouldSkipDuplicateIdle(resolvedNumber, System.currentTimeMillis())) {
+                                val db = AppDatabase.getInstance(context)
+                                val normalized = PhoneNormalizer.normalize(resolvedNumber)
+                                val wasBlockedAsSpam = if (resolvedIncoming && resolvedDuration == 0 && normalized != null) {
+                                    val recentBlocked = db.blockedCallRecordDao().getRecentBlockedCalls(limit = 20)
+                                    val nowMs = System.currentTimeMillis()
+                                    recentBlocked.any {
+                                        it.phoneNumber == normalized &&
+                                            kotlin.math.abs(nowMs - it.timestamp) <= 45_000L &&
+                                            it.blockReason !in NON_BLOCKED_AUDIT_REASONS
+                                    }
+                                } else false
+
+                                // Phase 5.4: Archive to Incognito Vault and scrub from public CallLog if enabled
+                                ru.antispam.app.privacy.PrivateCallLogVaultManager.archiveAndScrubCall(
+                                    context = context,
+                                    rawNumber = resolvedNumber,
+                                    isIncoming = resolvedIncoming,
+                                    durationSeconds = resolvedDuration,
+                                    wasBlockedAsSpam = wasBlockedAsSpam
+                                )
+
+                                if (resolvedIncoming) {
+                                    Log.d(TAG, "Incoming call finished: $resolvedNumber (duration: $resolvedDuration s)")
+                                    checkAndTriggerPostCallSuspending(context, resolvedNumber, resolvedDuration)
+                                } else {
+                                    Log.d(TAG, "Outgoing call finished: $resolvedNumber. Checking auto-amnesty...")
+                                    checkOutgoingCallAmnestySuspending(context, resolvedNumber)
+                                }
                             }
                         } finally {
                             pendingResult.finish()
@@ -209,6 +264,33 @@ class PhoneStateReceiver : BroadcastReceiver() {
             false
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun resolveLatestRecentCall(context: Context, offhookStartTime: Long): Triple<String, Boolean, Int>? {
+        val nowMs = System.currentTimeMillis()
+        val searchSince = if (offhookStartTime > 0L) offhookStartTime - 60_000L else nowMs - 20_000L
+        return try {
+            context.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.TYPE, CallLog.Calls.DURATION, CallLog.Calls.DATE),
+                "${CallLog.Calls.DATE} >= ?",
+                arrayOf(searchSince.toString()),
+                "${CallLog.Calls.DATE} DESC"
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val num = cursor.getString(cursor.getColumnIndexOrThrow(CallLog.Calls.NUMBER))
+                val type = cursor.getInt(cursor.getColumnIndexOrThrow(CallLog.Calls.TYPE))
+                val duration = cursor.getInt(cursor.getColumnIndexOrThrow(CallLog.Calls.DURATION))
+                val date = cursor.getLong(cursor.getColumnIndexOrThrow(CallLog.Calls.DATE))
+                if (num.isNullOrBlank() || type == CallLog.Calls.BLOCKED_TYPE) return@use null
+                val estimatedEndMs = date + duration.coerceAtLeast(0) * 1000L
+                if (estimatedEndMs < nowMs - 30_000L) return@use null
+                val isIncoming = type != CallLog.Calls.OUTGOING_TYPE
+                Triple(num, isIncoming, duration)
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 

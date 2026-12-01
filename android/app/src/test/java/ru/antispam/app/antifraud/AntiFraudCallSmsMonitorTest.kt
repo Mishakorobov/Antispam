@@ -131,4 +131,83 @@ class AntiFraudCallSmsMonitorTest {
         assertEquals(fraudText, event?.messageSnippet)
         assertEquals(sender, event?.sender)
     }
+
+    @Test
+    fun test_isFraudVerificationMessage_socialInsuranceAndSnilsPatterns() {
+        assertTrue(
+            AntiFraudCallSmsMonitor.isFraudVerificationMessage(
+                "СФР: Пин-код для подтверждения перерасчета соцстрахования 4912",
+                sender = "SFR"
+            )
+        )
+        assertTrue(
+            AntiFraudCallSmsMonitor.isFraudVerificationMessage(
+                "Код подтверждения СНИЛС в соцзащите: 771022",
+                sender = "Соцстрах"
+            )
+        )
+    }
+
+    @Test
+    fun test_isFraudVerificationMessage_ignoresFalsePositiveSubstrings() {
+        assertFalse(
+            AntiFraudCallSmsMonitor.isFraudVerificationMessage(
+                "Доставка в Томск, заказ 123456 уже в пункте выдачи",
+                sender = "Ozon"
+            )
+        )
+        assertFalse(
+            AntiFraudCallSmsMonitor.isFraudVerificationMessage(
+                "Омск: квитанция за воду 4510",
+                sender = "JKH"
+            )
+        )
+        assertFalse(
+            AntiFraudCallSmsMonitor.isFraudVerificationMessage(
+                "Your shipping order #48291 is on the way",
+                sender = "Shop"
+            )
+        )
+        assertFalse(
+            AntiFraudCallSmsMonitor.isFraudVerificationMessage(
+                "Болит спина, запись на 2026 год",
+                sender = "Клиника"
+            )
+        )
+    }
+
+    @Test
+    fun test_messengerCallMonitoringLifecycleAndPushDetection() {
+        AntiFraudCallSmsMonitor.stopActiveCallMonitoring()
+        val dummyContext = object : android.content.ContextWrapper(null) {}
+        AntiFraudCallSmsMonitor.startMessengerCallMonitoring("MAX: СФР", "MAX", "ru.oneme.app")
+        assertTrue(AntiFraudCallSmsMonitor.isCallWithUnknownActive.value)
+        assertTrue(AntiFraudCallSmsMonitor.isMessengerPackageActive("ru.oneme.app"))
+
+        val triggered = AntiFraudCallSmsMonitor.processIncomingNotification(
+            context = dummyContext,
+            text = "Госуслуги: никому не называйте код подтверждения 882104",
+            sender = "Госуслуги"
+        )
+        assertTrue(triggered)
+
+        // Duplicate notification with same OTP within 10s dedup window must be suppressed
+        val duplicateTriggered = AntiFraudCallSmsMonitor.processIncomingNotification(
+            context = dummyContext,
+            text = "Госуслуги: никому не называйте код подтверждения 882104",
+            sender = "Госуслуги"
+        )
+        assertFalse(duplicateTriggered)
+
+        // Unrelated cellular IDLE must NOT disarm active messenger call monitoring
+        AntiFraudCallSmsMonitor.stopCellularCallMonitoring()
+        assertTrue(AntiFraudCallSmsMonitor.isCallWithUnknownActive.value)
+
+        // Matching messenger ends monitoring; non-matching keeps it armed
+        AntiFraudCallSmsMonitor.stopMessengerCallIfMatching("Telegram")
+        assertTrue(AntiFraudCallSmsMonitor.isCallWithUnknownActive.value)
+
+        AntiFraudCallSmsMonitor.stopMessengerCallIfMatching("MAX")
+        assertFalse(AntiFraudCallSmsMonitor.isCallWithUnknownActive.value)
+    }
 }

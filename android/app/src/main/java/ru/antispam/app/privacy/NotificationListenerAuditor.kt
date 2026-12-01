@@ -184,6 +184,7 @@ object NotificationListenerAuditor {
         val apps = mutableListOf<NotificationListenerApp>()
 
         for ((pkgName, serviceName) in parsedComponents) {
+            if (pkgName.equals(context.packageName, ignoreCase = true)) continue
             val isTrusted = trustedPackages.contains(pkgName.lowercase().trim())
             try {
                 val appInfo = pm.getApplicationInfo(pkgName, 0)

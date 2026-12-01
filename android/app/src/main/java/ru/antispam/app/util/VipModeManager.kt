@@ -3,8 +3,8 @@ package ru.antispam.app.util
 import android.content.Context
 
 /**
- * VipModeManager: "Only Contacts" / "Night Dome" VIP profile.
- * When enabled, silences incoming calls from numbers not present in the user's contacts book,
+ * VipModeManager: "Only Contacts" / "Только контакты" VIP profile.
+ * When enabled, rejects incoming calls from numbers not present in the user's contacts book,
  * while guaranteeing unconditional pass-through for emergency services (112) and whitelisted banks.
  */
 object VipModeManager {

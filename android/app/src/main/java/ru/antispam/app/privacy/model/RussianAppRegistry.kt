@@ -213,8 +213,14 @@ object RussianAppRegistry {
 
         // --- 3. Супераппы, Соцсети и Операторы ---
         TargetServiceEntry(
-            "ru.vk.max",
+            "ru.oneme.app",
             "Мессенджер MAX",
+            RussianAppCategory.SUPERAPP_AND_TELECOM,
+            "Детектирует VPN, сканирует инвентарь приложений"
+        ),
+        TargetServiceEntry(
+            "ru.vk.max",
+            "Мессенджер MAX (VK)",
             RussianAppCategory.SUPERAPP_AND_TELECOM,
             "Детектирует VPN, сканирует инвентарь приложений"
         ),

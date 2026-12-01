@@ -60,33 +60,144 @@ object AntiFraudCallSmsMonitor {
     private val _lastAlertEvent = MutableStateFlow<AntiFraudAlertEvent?>(null)
     val lastAlertEvent: StateFlow<AntiFraudAlertEvent?> = _lastAlertEvent.asStateFlow()
 
-    // Sensitive context keywords indicative of 2FA login or transaction confirmation
+    // Longer unambiguous fraud/2FA stems and phrases
     val FRAUD_KEYWORDS = setOf(
-        "код", "code", "госуслуг", "gosuslugi", "900", "пароль", "password",
+        "госуслуг", "gosuslugi", "пароль", "password",
         "никому не сообщайте", "не называйте", "авторизац", "подтвержд",
-        "сбер", "sber", "тинькофф", "tinkoff", "т-банк", "t-bank",
-        "втб", "vtb", "альфа", "alfa", "яндекс", "yandex", "вход"
+        "сбербанк", "тинькофф", "tinkoff", "т-банк", "t-bank",
+        "соцстрах", "снилс", "соцфонд", "соцзащит",
+        "пенси", "перерасчет", "перерасчёт", "пинкод", "пин-код",
+        "домофон", "почта россии", "поликлиник", "энергосбыт", "цб рф", "налогов"
+    )
+
+    // Short tokens matched strictly on Unicode word boundaries (prevents "Томск"/"Омск"/"спина"/"shipping" false alarms)
+    private val FRAUD_EXACT_WORD_REGEX = Regex(
+        """(?<![\p{L}\p{N}])(код|кода|коду|кодом|коды|code|900|сбер|sber|втб|vtb|альфа|alfa|яндекс|yandex|вход|пин|pin|полис|омс|сфр|пфр|мфц|фнс|налог|фсб|мвд)(?![\p{L}\p{N}])""",
+        RegexOption.IGNORE_CASE
     )
 
     // Regex finding 4 to 8 digit verification codes
     val EMBEDDED_OTP_REGEX = Regex("\\b\\d{4,8}\\b")
 
+    private const val MAX_MESSENGER_CALL_DURATION_MS = 45 * 60_000L
+    private const val SECURITY_MSG_DEDUP_WINDOW_MS = 10_000L
+
+    private data class ActiveMessengerCall(
+        val callerLabel: String,
+        val messengerName: String,
+        val packageName: String?,
+        val armedAtMs: Long
+    )
+
+    private val stateLock = Any()
+
+    @Volatile
+    private var activeCellularCaller: String? = null
+
+    @Volatile
+    private var activeMessengerCall: ActiveMessengerCall? = null
+
+    @Volatile
+    private var lastAlertDedupKey: String? = null
+
+    @Volatile
+    private var lastAlertDedupAtMs: Long = 0L
+
+    private fun syncStateFlowsLocked() {
+        val cellular = activeCellularCaller
+        val messenger = activeMessengerCall
+        _activeCallerNumber.value = cellular ?: messenger?.callerLabel
+        _isCallWithUnknownActive.value = (cellular != null) || (messenger != null)
+    }
+
+    private fun pruneExpiredMessengerCall() {
+        val current = activeMessengerCall ?: return
+        if (System.currentTimeMillis() - current.armedAtMs > MAX_MESSENGER_CALL_DURATION_MS) {
+            synchronized(stateLock) {
+                val latest = activeMessengerCall
+                if (latest != null && System.currentTimeMillis() - latest.armedAtMs > MAX_MESSENGER_CALL_DURATION_MS) {
+                    Log.i(TAG, "Auto-disarming expired messenger call monitor (${latest.messengerName})")
+                    activeMessengerCall = null
+                    syncStateFlowsLocked()
+                }
+            }
+        }
+    }
+
     /**
-     * Starts tracking an active conversation with an unknown caller.
+     * Starts tracking an active cellular conversation with an unknown caller.
      */
     fun startActiveCallMonitoring(callerNumber: String) {
-        _activeCallerNumber.value = callerNumber
-        _isCallWithUnknownActive.value = true
+        synchronized(stateLock) {
+            activeCellularCaller = callerNumber
+            syncStateFlowsLocked()
+        }
         Log.i(TAG, "Active call with unknown number started: $callerNumber. Anti-Fraud Monitor armed.")
     }
 
     /**
-     * Stops tracking when the call terminates.
+     * Disarms cellular call monitoring without clearing an active VoIP messenger call.
+     */
+    fun stopCellularCallMonitoring() {
+        synchronized(stateLock) {
+            if (activeCellularCaller != null) {
+                activeCellularCaller = null
+                syncStateFlowsLocked()
+                Log.i(TAG, "Active cellular call ended.")
+            }
+        }
+    }
+
+    /**
+     * Starts tracking an active VoIP conversation with an unknown caller in a messenger (e.g. MAX, Telegram).
+     */
+    fun startMessengerCallMonitoring(
+        callerLabel: String,
+        messengerName: String,
+        packageName: String? = null
+    ) {
+        synchronized(stateLock) {
+            activeMessengerCall = ActiveMessengerCall(
+                callerLabel = callerLabel,
+                messengerName = messengerName,
+                packageName = packageName?.lowercase(),
+                armedAtMs = System.currentTimeMillis()
+            )
+            syncStateFlowsLocked()
+        }
+        Log.i(TAG, "Active messenger call ($messengerName) started: $callerLabel. Anti-Fraud Monitor armed.")
+    }
+
+    fun isMessengerPackageActive(packageName: String): Boolean {
+        pruneExpiredMessengerCall()
+        val pkg = activeMessengerCall?.packageName ?: return false
+        return pkg.equals(packageName, ignoreCase = true)
+    }
+
+    /**
+     * Disarms messenger call monitoring when the matching messenger call notification disappears.
+     */
+    fun stopMessengerCallIfMatching(messengerName: String) {
+        synchronized(stateLock) {
+            val current = activeMessengerCall
+            if (current != null && current.messengerName.equals(messengerName, ignoreCase = true)) {
+                activeMessengerCall = null
+                syncStateFlowsLocked()
+                Log.i(TAG, "Active messenger call ($messengerName) ended.")
+            }
+        }
+    }
+
+    /**
+     * Stops all active call tracking when the conversation terminates.
      */
     fun stopActiveCallMonitoring() {
         Log.i(TAG, "Active call ended. Disarming Anti-Fraud Monitor.")
-        _isCallWithUnknownActive.value = false
-        _activeCallerNumber.value = null
+        synchronized(stateLock) {
+            activeCellularCaller = null
+            activeMessengerCall = null
+            syncStateFlowsLocked()
+        }
     }
 
     /**
@@ -99,6 +210,8 @@ object AntiFraudCallSmsMonitor {
 
         val dynamicKeywords = ru.antispam.app.security.DynamicConfigManager.getDynamicAntifraudKeywords()
         val hasKeyword = FRAUD_KEYWORDS.any { lowerText.contains(it) || lowerSender.contains(it) } ||
+                FRAUD_EXACT_WORD_REGEX.containsMatchIn(text) ||
+                (!sender.isNullOrBlank() && FRAUD_EXACT_WORD_REGEX.containsMatchIn(sender)) ||
                 dynamicKeywords.any { lowerText.contains(it.lowercase()) || lowerSender.contains(it.lowercase()) }
         val hasOtpCode = EMBEDDED_OTP_REGEX.containsMatchIn(text)
 
@@ -110,12 +223,36 @@ object AntiFraudCallSmsMonitor {
      * the SMS contains a verification code, triggers the emergency HUD alert.
      */
     fun processIncomingSms(context: Context, text: String?, sender: String?): Boolean {
+        return processIncomingSecurityMessage(context, text, sender)
+    }
+
+    /**
+     * Processes an incoming push notification during an active unknown cellular or messenger call.
+     */
+    fun processIncomingNotification(context: Context, text: String?, sender: String?): Boolean {
+        return processIncomingSecurityMessage(context, text, sender)
+    }
+
+    private fun processIncomingSecurityMessage(context: Context, text: String?, sender: String?): Boolean {
+        pruneExpiredMessengerCall()
         if (!_isCallWithUnknownActive.value) {
             return false // No active call with unknown number
         }
 
         if (!isFraudVerificationMessage(text, sender)) {
             return false // Ordinary non-verification message
+        }
+
+        val otpMatch = EMBEDDED_OTP_REGEX.find(text.orEmpty())?.value
+        val dedupKey = otpMatch ?: "${sender.orEmpty().trim().lowercase()}:${text.orEmpty().trim().take(80).lowercase()}"
+        val now = System.currentTimeMillis()
+        synchronized(stateLock) {
+            if (lastAlertDedupKey == dedupKey && (now - lastAlertDedupAtMs) <= SECURITY_MSG_DEDUP_WINDOW_MS) {
+                Log.d(TAG, "Skipping duplicate anti-fraud alert within dedup window")
+                return false
+            }
+            lastAlertDedupKey = dedupKey
+            lastAlertDedupAtMs = now
         }
 
         val caller = _activeCallerNumber.value ?: "Неизвестный номер"

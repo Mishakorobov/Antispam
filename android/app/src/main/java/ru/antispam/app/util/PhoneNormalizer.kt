@@ -2,6 +2,26 @@ package ru.antispam.app.util
 
 object PhoneNormalizer {
 
+    private val HIDDEN_NUMBER_TOKENS = setOf(
+        "-1", "-2", "-3",
+        "unknown", "private", "restricted", "anonymous", "unavailable", "withheld", "blocked",
+        "скрытый", "скрытый номер", "неизвестный", "неизвестный номер", "неизвестно"
+    )
+
+    fun isHiddenNumberToken(rawNumber: String?): Boolean {
+        if (rawNumber.isNullOrBlank()) return true
+        val trimmed = rawNumber.trim().lowercase()
+        if (trimmed in HIDDEN_NUMBER_TOKENS) {
+            return true
+        }
+        val atIndex = trimmed.indexOf('@')
+        if (atIndex >= 0) {
+            val localPart = trimmed.substring(0, atIndex).trim()
+            return localPart.isEmpty() || localPart in HIDDEN_NUMBER_TOKENS
+        }
+        return trimmed.none { it.isDigit() }
+    }
+
     /**
      * Normalizes any input phone number string into an 11-digit Russian Long (7XXXXXXXXXX).
      * Handles +7, 8, spaces, parentheses, hyphens, and leading 10-digit formats.

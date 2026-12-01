@@ -7,13 +7,16 @@ data class PresetConfiguration(
     val blockSurveys: Boolean,
     val blockFinancial: Boolean,
     val blockSilentCalls: Boolean,
+    val blockHiddenNumbers: Boolean,
     val postCallEnabled: Boolean,
     val micGuardEnabled: Boolean,
     val jammerAutoEnabled: Boolean,
     val clipboardGuardEnabled: Boolean,
     val callVaultEnabled: Boolean,
     val deliveryModeActive: Boolean,
-    val blockForeignPlus7Active: Boolean
+    val blockForeignPlus7Active: Boolean,
+    val vipModeOnlyContacts: Boolean = false,
+    val messengerGuardEnabled: Boolean = false
 )
 
 /**
@@ -55,6 +58,11 @@ enum class ProtectionPreset(
         title = "Максимальный бункер",
         subtitle = "Полная изоляция: Сейф журнала звонков и скрытие уведомлений",
         description = "Режим максимальной скрытности. Все защитные экраны активны, звонки шифруются в приватном Сейфе и стираются из системы, уведомления скрыты."
+    ),
+    ELDERLY_CARE(
+        title = "Только контакты",
+        subtitle = "Пропускать только контакты в телефоне и мессенджерах (MAX, Telegram, WhatsApp)",
+        description = "Максимальная защита от незнакомцев и мошенников: пропускает только сохранённые контакты, официальные банки и 112; блокирует посторонних в мессенджерах и звонки с +7 6xx/7xx. Контакты не скрываются в Сейф."
     );
 
     fun getConfiguration(): PresetConfiguration = when (this) {
@@ -62,37 +70,61 @@ enum class ProtectionPreset(
             blockSurveys = true,
             blockFinancial = true,
             blockSilentCalls = true,
+            blockHiddenNumbers = false,
             postCallEnabled = true,
             micGuardEnabled = false,
             jammerAutoEnabled = false,
             clipboardGuardEnabled = false,
             callVaultEnabled = false,
             deliveryModeActive = true,
-            blockForeignPlus7Active = false
+            blockForeignPlus7Active = false,
+            vipModeOnlyContacts = false,
+            messengerGuardEnabled = false
         )
         ANTI_EAVESDROPPING -> PresetConfiguration(
             blockSurveys = true,
             blockFinancial = true,
             blockSilentCalls = true,
+            blockHiddenNumbers = true,
             postCallEnabled = true,
             micGuardEnabled = true,
             jammerAutoEnabled = true,
             clipboardGuardEnabled = true,
             callVaultEnabled = false,
             deliveryModeActive = false,
-            blockForeignPlus7Active = false
+            blockForeignPlus7Active = false,
+            vipModeOnlyContacts = false,
+            messengerGuardEnabled = true
         )
         MAX_BUNKER -> PresetConfiguration(
             blockSurveys = true,
             blockFinancial = true,
             blockSilentCalls = true,
+            blockHiddenNumbers = true,
             postCallEnabled = false, // Stealth: hide post-call popups
             micGuardEnabled = true,
             jammerAutoEnabled = true,
             clipboardGuardEnabled = true,
             callVaultEnabled = true,  // Encrypted call log vault
             deliveryModeActive = false,
-            blockForeignPlus7Active = true // Block foreign +7 spoofing
+            blockForeignPlus7Active = true, // Block foreign +7 spoofing
+            vipModeOnlyContacts = false,
+            messengerGuardEnabled = true
+        )
+        ELDERLY_CARE -> PresetConfiguration(
+            blockSurveys = true,
+            blockFinancial = true,
+            blockSilentCalls = true,
+            blockHiddenNumbers = true,
+            postCallEnabled = true,
+            micGuardEnabled = true,
+            jammerAutoEnabled = true,
+            clipboardGuardEnabled = true,
+            callVaultEnabled = false, // Keep trusted contacts visible in normal history
+            deliveryModeActive = false,
+            blockForeignPlus7Active = true,
+            vipModeOnlyContacts = true,
+            messengerGuardEnabled = true
         )
     }
 

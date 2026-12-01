@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.telecom.Call
 import android.telecom.CallScreeningService
 import android.telecom.Connection
+import android.telecom.TelecomManager
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +27,24 @@ class AntiSpamCallScreeningService : CallScreeningService() {
 
     companion object {
         private const val TAG = "AntiSpamScreener"
+
+        internal fun isHiddenOrAnonymousCaller(
+            rawNumber: String?,
+            handlePresentation: Int
+        ): Boolean {
+            if (handlePresentation > 0 && handlePresentation != TelecomManager.PRESENTATION_ALLOWED) {
+                return true
+            }
+            return PhoneNormalizer.isHiddenNumberToken(rawNumber)
+        }
+
+        internal fun shouldAllowBeforeVerificationFailure(
+            isContact: Boolean,
+            isLocalWhitelisted: Boolean,
+            isEmergency: Boolean
+        ): Boolean {
+            return isContact || isLocalWhitelisted || isEmergency
+        }
 
         internal fun shouldBlockPoolCategory(
             category: String?,
@@ -49,26 +68,53 @@ class AntiSpamCallScreeningService : CallScreeningService() {
 
     override fun onScreenCall(callDetails: Call.Details) {
         val t0 = SystemClock.elapsedRealtimeNanos()
+        if (callDetails.callDirection == Call.Details.DIRECTION_OUTGOING) {
+            allowCall(callDetails)
+            return
+        }
+
         val rawHandle: Uri? = callDetails.handle
         val rawNumber = rawHandle?.schemeSpecificPart
 
         // Opportunistically sync if database has not updated in > 24 hours (bypasses aggressive OEM sleep)
         checkOpportunisticSync()
 
-        if (rawNumber.isNullOrBlank()) {
-            allowCall(callDetails)
+        val settingsPrefs = applicationContext.getSharedPreferences("antispam_settings", MODE_PRIVATE)
+        val blockHiddenNumbers = settingsPrefs.getBoolean("block_hidden_numbers", true)
+        if (blockHiddenNumbers && isHiddenOrAnonymousCaller(rawNumber, callDetails.handlePresentation)) {
+            val durationMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
+            if (DeliveryModeManager.isDeliveryModeActive(applicationContext)) {
+                Log.i(TAG, "SILENCED (Hidden / Anonymous Caller during Delivery Mode): in ${"%.2f".format(durationMs)} ms")
+                silenceCallForDelivery(
+                    callDetails = callDetails,
+                    phoneNumber = 0L,
+                    rawNumber = rawNumber.orEmpty(),
+                    formattedOverride = "Скрытый номер",
+                    operator = "Без определителя",
+                    category = "HIDDEN"
+                )
+            } else {
+                Log.w(TAG, "BLOCKED (Hidden / Anonymous Caller, presentation=${callDetails.handlePresentation}): in ${"%.2f".format(durationMs)} ms")
+                rejectCallHard(
+                    callDetails = callDetails,
+                    phoneNumber = 0L,
+                    rawNumber = rawNumber.orEmpty(),
+                    formattedOverride = "Скрытый номер",
+                    operator = "Без определителя",
+                    category = "HIDDEN",
+                    reason = "BLOCKED_HIDDEN_NUMBER"
+                )
+            }
             return
         }
 
-        val normalizedNumber = PhoneNormalizer.normalize(rawNumber)
-        if (normalizedNumber == null) {
-            allowCall(callDetails)
-            return
-        }
+        val safeRawNumber = rawNumber.orEmpty()
+        val normalizedNumber = PhoneNormalizer.normalize(safeRawNumber)
+            ?: PhoneNormalizer.normalizeShortCode(safeRawNumber)
 
         serviceScope.launch {
             try {
-                screenCallInternal(callDetails, rawNumber, normalizedNumber, t0)
+                screenCallInternal(callDetails, safeRawNumber, normalizedNumber, t0)
             } catch (e: Throwable) {
                 Log.e(TAG, "Unexpected error in screening call +$normalizedNumber: ${e.message}", e)
                 allowCall(callDetails)
@@ -79,73 +125,89 @@ class AntiSpamCallScreeningService : CallScreeningService() {
     private fun screenCallInternal(
         callDetails: Call.Details,
         rawNumber: String,
-        normalizedNumber: Long,
+        normalizedNumber: Long?,
         t0: Long
     ) {
-        // Step 0: Verification status check (Anti-Spoofing / ЕПВВ "Антифрод")
-        // If carrier signals caller ID was forged, block immediately without poisoning community pools
+        // Step 0: Always pass saved contacts, user's personal whitelist, and emergency numbers (112, 101-104)
+        // BEFORE checking carrier EPVV/STIR verification status. Official banks/Gosuslugi are checked AFTER
+        // verification so spoofed bank calls (VERIFICATION_STATUS_FAILED) are still caught.
+        val isContact = ContactLookupHelper.isContact(contentResolver, rawNumber, normalizedNumber)
+        val isLocalWhitelisted = normalizedNumber != null && db.localWhitelistDao().isWhitelisted(normalizedNumber)
+        val isEmergency = normalizedNumber != null && ru.antispam.app.util.OfficialWhitelistRegistry.isEmergencyNumber(normalizedNumber)
+
+        if (shouldAllowBeforeVerificationFailure(isContact, isLocalWhitelisted, isEmergency)) {
+            val durationMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
+            Log.d(TAG, "ALLOWED (Contact/Personal Whitelist/Emergency): $rawNumber in ${"%.2f".format(durationMs)} ms")
+            allowCall(callDetails)
+            return
+        }
+
+        // Step 1: Verification status check (Anti-Spoofing / ЕПВВ "Антифрод") for non-contact callers
+        // If carrier signals caller ID was forged (including forged 900/Gosuslugi), block immediately
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (callDetails.callerNumberVerificationStatus == Connection.VERIFICATION_STATUS_FAILED) {
                 val durationMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
-                Log.w(TAG, "BLOCKED (Spoofed Caller ID / Verification Failed): +$normalizedNumber in ${"%.2f".format(durationMs)} ms")
-
-                recordBlockedCall(
-                    phoneNumber = normalizedNumber,
+                Log.w(TAG, "BLOCKED (Spoofed Caller ID / Verification Failed): $rawNumber in ${"%.2f".format(durationMs)} ms")
+                rejectCallHard(
+                    callDetails = callDetails,
+                    phoneNumber = normalizedNumber ?: 0L,
                     rawNumber = rawNumber,
                     operator = null,
                     category = "SPOOFING",
                     reason = "SPOOFED_CALLER_ID"
                 )
-
-                val response = CallResponse.Builder()
-                    .setDisallowCall(true)      // Intercept and prevent call ringing
-                    .setRejectCall(true)        // Reject the incoming call
-                    .setSkipCallLog(false)      // Keep visible entry in call log for user transparency
-                    .setSkipNotification(true)  // Do not play ringtone or wake up screen
-                    .build()
-
-                respondToCall(callDetails, response)
                 return
             }
         }
 
-        // Step 1: Instant check for contacts, local whitelist, or enabled official groups (< 1ms)
-        val isContact = ContactLookupHelper.isContact(contentResolver, rawNumber, normalizedNumber)
-        val isWhitelisted = db.localWhitelistDao().isWhitelisted(normalizedNumber) ||
+        // Step 1.2: Official banks & government whitelist (after carrier anti-spoofing check)
+        val isOfficialWhitelisted = normalizedNumber != null &&
             ru.antispam.app.util.OfficialWhitelistRegistry.isWhitelistedByEnabledGroup(
                 applicationContext,
                 normalizedNumber
             )
-
-        if (isContact || isWhitelisted) {
+        if (isOfficialWhitelisted) {
             val durationMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
-            Log.d(TAG, "ALLOWED (Contact/Whitelist): +$normalizedNumber in ${"%.2f".format(durationMs)} ms")
+            Log.d(TAG, "ALLOWED (Official Whitelist): $rawNumber in ${"%.2f".format(durationMs)} ms")
             allowCall(callDetails)
             return
         }
 
-        // Step 1.5: VIP Mode ("Только контакты" / "Ночной купол")
-        // Silences any incoming calls not in contacts (emergency & banks still pass through via whitelist)
+        val isDeliveryMode = DeliveryModeManager.isDeliveryModeActive(applicationContext)
+
+        // Step 1.5: VIP Mode ("Только контакты")
+        // Hard-rejects any incoming call not in contacts (unless READ_CONTACTS is missing -> fail safe, or Delivery Mode -> silence)
         if (ru.antispam.app.util.VipModeManager.isVipModeActive(applicationContext)) {
-            val durationMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
-            Log.i(TAG, "SILENCED (VIP Mode Active): +$normalizedNumber in ${"%.2f".format(durationMs)} ms")
+            if (!ContactLookupHelper.hasContactsPermission(applicationContext)) {
+                Log.w(TAG, "VIP Mode active but READ_CONTACTS permission missing; failing safe to standard spam-pool screening")
+            } else if (isDeliveryMode) {
+                val durationMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
+                Log.i(TAG, "SILENCED (VIP Mode softened by Delivery Mode): $rawNumber in ${"%.2f".format(durationMs)} ms")
+                silenceCallForDelivery(
+                    callDetails = callDetails,
+                    phoneNumber = normalizedNumber ?: 0L,
+                    rawNumber = rawNumber,
+                    operator = "Режим «Жду доставку»",
+                    category = "VIP_MODE"
+                )
+                return
+            } else {
+                val durationMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
+                Log.i(TAG, "BLOCKED (VIP Mode / Only Contacts Active): $rawNumber in ${"%.2f".format(durationMs)} ms")
+                rejectCallHard(
+                    callDetails = callDetails,
+                    phoneNumber = normalizedNumber ?: 0L,
+                    rawNumber = rawNumber,
+                    operator = "Режим «Только контакты»",
+                    category = "VIP_MODE",
+                    reason = "BLOCKED_VIP_MODE"
+                )
+                return
+            }
+        }
 
-            recordBlockedCall(
-                phoneNumber = normalizedNumber,
-                rawNumber = rawNumber,
-                operator = null,
-                category = "VIP_MODE",
-                reason = "SILENCED_VIP_MODE"
-            )
-
-            val response = CallResponse.Builder()
-                .setDisallowCall(false)
-                .setRejectCall(false)
-                .setSilenceCall(true)
-                .setSkipNotification(true)
-                .build()
-
-            respondToCall(callDetails, response)
+        if (normalizedNumber == null) {
+            allowCall(callDetails)
             return
         }
 
@@ -156,23 +218,14 @@ class AntiSpamCallScreeningService : CallScreeningService() {
         ) {
             val durationMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
             Log.w(TAG, "BLOCKED (Foreign +7 / Kazakhstan): +$normalizedNumber in ${"%.2f".format(durationMs)} ms")
-
-            recordBlockedCall(
+            rejectCallHard(
+                callDetails = callDetails,
                 phoneNumber = normalizedNumber,
                 rawNumber = rawNumber,
                 operator = "Казахстан (+7)",
                 category = "FOREIGN_PLUS7",
                 reason = "BLOCKED_FOREIGN_PLUS7"
             )
-
-            val response = CallResponse.Builder()
-                .setDisallowCall(true)      // Intercept and prevent call ringing
-                .setRejectCall(true)        // Reject the incoming call
-                .setSkipCallLog(false)      // Keep visible entry in call log for user transparency
-                .setSkipNotification(true)  // Do not play ringtone or wake up screen
-                .build()
-
-            respondToCall(callDetails, response)
             return
         }
 
@@ -194,54 +247,84 @@ class AntiSpamCallScreeningService : CallScreeningService() {
                 return
             }
 
-            val isDeliveryMode = DeliveryModeManager.isDeliveryModeActive(applicationContext)
-
             if (isDeliveryMode) {
                 // Courier / Delivery mode: mute ringer (quiet call) but do not reject
                 // Allows couriers and taxi drivers on virtual PBX to connect
                 Log.i(TAG, "SILENCED (Delivery Mode Active): +$normalizedNumber in ${"%.2f".format(durationMs)} ms")
-
-                recordBlockedCall(
+                silenceCallForDelivery(
+                    callDetails = callDetails,
                     phoneNumber = normalizedNumber,
                     rawNumber = rawNumber,
                     operator = pool.operator,
-                    category = pool.category,
-                    reason = "SILENCED_DELIVERY"
+                    category = pool.category
                 )
-
-                val response = CallResponse.Builder()
-                    .setDisallowCall(false)     // Allow call to come through
-                    .setSilenceCall(true)       // Mute the ringer sound
-                    .setSkipNotification(false) // Keep visual incoming call screen visible
-                    .setSkipCallLog(false)
-                    .build()
-
-                respondToCall(callDetails, response)
             } else {
                 // Standard mode: hard reject
                 Log.i(TAG, "BLOCKED (Spam Pool Match): +$normalizedNumber in ${"%.2f".format(durationMs)} ms")
-
-                recordBlockedCall(
+                rejectCallHard(
+                    callDetails = callDetails,
                     phoneNumber = normalizedNumber,
                     rawNumber = rawNumber,
                     operator = pool.operator,
                     category = pool.category,
                     reason = "SPAM_POOL"
                 )
-
-                val response = CallResponse.Builder()
-                    .setDisallowCall(true)      // Intercept and prevent call ringing
-                    .setRejectCall(true)        // Reject the incoming call
-                    .setSkipCallLog(false)      // Keep visible entry in call log for user transparency
-                    .setSkipNotification(true)  // Do not play ringtone or wake up screen
-                    .build()
-
-                respondToCall(callDetails, response)
             }
         } else {
             Log.d(TAG, "ALLOWED (Clean Number): +$normalizedNumber in ${"%.2f".format(durationMs)} ms")
             allowCall(callDetails)
         }
+    }
+
+    private fun silenceCallForDelivery(
+        callDetails: Call.Details,
+        phoneNumber: Long,
+        rawNumber: String,
+        formattedOverride: String? = null,
+        operator: String?,
+        category: String?
+    ) {
+        recordBlockedCall(
+            phoneNumber = phoneNumber,
+            rawNumber = rawNumber,
+            formattedOverride = formattedOverride,
+            operator = operator,
+            category = category,
+            reason = "SILENCED_DELIVERY"
+        )
+        val response = CallResponse.Builder()
+            .setDisallowCall(false)     // Allow call to come through
+            .setSilenceCall(true)       // Mute the ringer sound
+            .setSkipNotification(false) // Keep visual incoming call screen visible
+            .setSkipCallLog(false)
+            .build()
+        respondToCall(callDetails, response)
+    }
+
+    private fun rejectCallHard(
+        callDetails: Call.Details,
+        phoneNumber: Long,
+        rawNumber: String,
+        formattedOverride: String? = null,
+        operator: String?,
+        category: String?,
+        reason: String
+    ) {
+        recordBlockedCall(
+            phoneNumber = phoneNumber,
+            rawNumber = rawNumber,
+            formattedOverride = formattedOverride,
+            operator = operator,
+            category = category,
+            reason = reason
+        )
+        val response = CallResponse.Builder()
+            .setDisallowCall(true)      // Intercept and prevent call ringing
+            .setRejectCall(true)        // Reject the incoming call
+            .setSkipCallLog(false)      // Keep visible entry in call log for user transparency
+            .setSkipNotification(true)  // Do not play ringtone or wake up screen
+            .build()
+        respondToCall(callDetails, response)
     }
 
     private fun allowCall(callDetails: Call.Details) {
@@ -252,6 +335,7 @@ class AntiSpamCallScreeningService : CallScreeningService() {
     private fun recordBlockedCall(
         phoneNumber: Long,
         rawNumber: String,
+        formattedOverride: String? = null,
         operator: String?,
         category: String?,
         reason: String
@@ -261,7 +345,7 @@ class AntiSpamCallScreeningService : CallScreeningService() {
                 db.blockedCallRecordDao().insert(
                     BlockedCallRecordEntity(
                         phoneNumber = phoneNumber,
-                        formattedNumber = PhoneNormalizer.formatPretty(rawNumber),
+                        formattedNumber = formattedOverride ?: PhoneNormalizer.formatPretty(rawNumber),
                         operatorName = operator,
                         category = category,
                         blockReason = reason,

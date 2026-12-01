@@ -139,6 +139,7 @@ object AccessibilityAuditor {
         val apps = mutableListOf<AccessibilityServiceApp>()
 
         for ((pkgName, serviceName) in parsedComponents) {
+            if (pkgName.equals(context.packageName, ignoreCase = true)) continue
             val isTrusted = trustedServices.contains(pkgName.lowercase().trim())
             try {
                 val appInfo = pm.getApplicationInfo(pkgName, 0)
