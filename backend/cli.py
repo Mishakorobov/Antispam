@@ -190,7 +190,7 @@ def export_android(
 
     console.print(f"[cyan]Exporting optimized SQLite database to {out_file}...[/cyan]")
     with engine.connect() as conn:
-        conn.execute(text(f"VACUUM INTO '{out_file.as_posix()}';"))
+        conn.execute(text("VACUUM INTO :path"), {"path": out_file.as_posix()})
 
     console.print(f"[bold green]Successfully exported Android seed database: {out_file} ({out_file.stat().st_size / (1024*1024):.2f} MB)[/bold green]")
 
@@ -313,28 +313,32 @@ def export_ios(
     init_db()
     session = SessionLocal()
     try:
-        blocks = (
+        raw_blocks = (
             session.query(ActiveBlock)
             .filter(ActiveBlock.status == "ACTIVE")
-            .order_by(ActiveBlock.range_start.asc())
             .all()
         )
-        numbers = []
-        last_num = 0
-        for b in blocks:
+        effective_limit = min(limit, settings.ios_export_max_numbers)
+
+        def block_priority_key(b: ActiveBlock):
             span = (b.range_end - b.range_start) + 1
-            if len(numbers) + span > limit:
-                remaining = limit - len(numbers)
-                span = max(0, remaining)
-            curr = max(b.range_start, last_num + 1)
-            target_end = min(b.range_end, curr + span - 1)
-            while curr <= target_end and len(numbers) < limit:
-                if curr > last_num:
-                    numbers.append(curr)
-                    last_num = curr
-                curr += 1
-            if len(numbers) >= limit:
+            tier = 0 if span == 1 else (1 if span <= 100 else 2)
+            return (tier, -b.repeat_count, -b.confidence_score, b.range_start)
+
+        sorted_blocks = sorted(raw_blocks, key=block_priority_key)
+        selected_set: set[int] = set()
+        for b in sorted_blocks:
+            if len(selected_set) >= effective_limit:
                 break
+            span = (b.range_end - b.range_start) + 1
+            if span == 1:
+                selected_set.add(b.range_start)
+            else:
+                for num in range(b.range_start, b.range_end + 1):
+                    selected_set.add(num)
+                    if len(selected_set) >= effective_limit:
+                        break
+        numbers = sorted(selected_set)
 
         output.parent.mkdir(parents=True, exist_ok=True)
         with open(output, "w", encoding="utf-8") as f:

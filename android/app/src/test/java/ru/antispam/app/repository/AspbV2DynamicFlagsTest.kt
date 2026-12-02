@@ -103,19 +103,21 @@ class AspbV2DynamicFlagsTest {
 
         val body = v1Payload.copyOfRange(16, v1Payload.size)
 
-        val signer = Ed25519Signer()
-        signer.init(true, privKey)
-        signer.update(body, 0, body.size)
-        val signature = signer.generateSignature()
-
         val v2Header = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
         v2Header.put(magic)
         v2Header.putShort(2.toShort()) // proto_version = 2
         v2Header.putInt(curVer)
         v2Header.putShort(flags)
         v2Header.putInt(configLen)
+        val v2HeaderBytes = v2Header.array()
 
-        return v2Header.array() + signature + body
+        val signedInput = v2HeaderBytes + body
+        val signer = Ed25519Signer()
+        signer.init(true, privKey)
+        signer.update(signedInput, 0, signedInput.size)
+        val signature = signer.generateSignature()
+
+        return v2HeaderBytes + signature + body
     }
 
     @Test

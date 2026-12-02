@@ -1,7 +1,7 @@
-import struct
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 from backend.api.schemas import BlockItem, PoolsDeltaResponse, PhoneInfoResponse
+from backend.aspb import CATEGORY_MAP, build_aspb_payload
 from backend.clustering import get_current_version
 from backend.database import get_db_session
 from backend.models import ActiveBlock, BlockDelta, RegistryRange
@@ -15,8 +15,6 @@ router = APIRouter(prefix="/api/v1", tags=["Pools"])
 
 MAX_ALLOWED_DELTA_GAP = 15_000
 
-from backend.aspb import CATEGORY_MAP, build_aspb_payload
-
 @router.get(
     "/pools",
     response_model=PoolsDeltaResponse,
@@ -28,6 +26,7 @@ from backend.aspb import CATEGORY_MAP, build_aspb_payload
 def get_pools_delta(
     since: int = Query(0, ge=0, description="Last version seen by client"),
     limit: int = Query(5000, ge=1, le=20000, description="Max deltas to return in one batch"),
+    offset: int = Query(0, ge=0, description="Pagination offset for full sync batches"),
     db: Session = Depends(get_db_session)
 ):
     """
@@ -46,9 +45,13 @@ def get_pools_delta(
         active_blocks = (
             db.query(ActiveBlock)
             .filter(ActiveBlock.status == "ACTIVE")
-            .limit(limit)
+            .order_by(ActiveBlock.range_start.asc())
+            .offset(offset)
+            .limit(limit + 1)
             .all()
         )
+        has_more = len(active_blocks) > limit
+        returned_blocks = active_blocks[:limit]
         added_items = [
             BlockItem(
                 range_start=b.range_start,
@@ -57,12 +60,12 @@ def get_pools_delta(
                 category=b.category,
                 version=b.version,
             )
-            for b in active_blocks
+            for b in returned_blocks
         ]
         return PoolsDeltaResponse(
             current_version=current_ver,
             full_sync_required=True,
-            has_more=len(added_items) == limit,
+            has_more=has_more,
             added=added_items,
             removed=[],
         )
@@ -112,6 +115,7 @@ def get_pools_delta(
 def get_pools_binary(
     since: int = Query(0, ge=0, description="Last version seen by client"),
     limit: int = Query(5000, ge=1, le=20000, description="Max deltas to return in one batch"),
+    offset: int = Query(0, ge=0, description="Pagination offset for full sync batches"),
     db: Session = Depends(get_db_session)
 ):
     """
@@ -131,13 +135,16 @@ def get_pools_binary(
         active_blocks = (
             db.query(ActiveBlock)
             .filter(ActiveBlock.status == "ACTIVE")
-            .limit(limit)
+            .order_by(ActiveBlock.range_start.asc())
+            .offset(offset)
+            .limit(limit + 1)
             .all()
         )
-        has_more = len(active_blocks) == limit
+        has_more = len(active_blocks) > limit
+        returned_blocks = active_blocks[:limit]
         added_records = [
-            (b.range_start, b.range_end, CATEGORY_MAP.get(b.category, 0), b.version)
-            for b in active_blocks
+            (b.range_start, b.range_end, CATEGORY_MAP.get(b.category, 1), b.version)
+            for b in returned_blocks
         ]
         removed_records = []
     else:
@@ -151,7 +158,7 @@ def get_pools_binary(
         has_more = len(deltas) > limit
         returned = deltas[:limit]
         added_records = [
-            (d.range_start, d.range_end, CATEGORY_MAP.get(d.category, 0), d.version)
+            (d.range_start, d.range_end, CATEGORY_MAP.get(d.category, 1), d.version)
             for d in returned if d.action == "ADD"
         ]
         removed_records = [

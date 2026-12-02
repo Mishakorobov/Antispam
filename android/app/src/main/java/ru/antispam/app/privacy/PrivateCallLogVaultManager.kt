@@ -10,6 +10,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -46,6 +47,7 @@ object PrivateCallLogVaultManager {
     // Multi-stage retry delays for catching asynchronous system write
     val RETRY_DELAYS_MS = listOf(400L, 1000L, 2200L)
     const val OBSERVER_TIMEOUT_MS = 3500L
+    private val vaultScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun isVaultEnabled(context: Context): Boolean {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -264,7 +266,7 @@ object PrivateCallLogVaultManager {
         normalized: Long,
         timestamp: Long,
         alreadyScrubbed: Boolean,
-        coroutineScope: CoroutineScope = CoroutineScope(Dispatchers.IO),
+        coroutineScope: CoroutineScope = vaultScope,
         durationSeconds: Int = 0
     ) {
         coroutineScope.launch {

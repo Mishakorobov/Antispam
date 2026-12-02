@@ -117,18 +117,16 @@ object NotificationListenerAuditor {
             )
         }
 
-        // 2. Verified smartwatch / fitness companion app
+        // 2. Verified smartwatch / fitness companion app (avoid broad "watch"/"health" substrings)
         if (KNOWN_WEARABLE_COMPANIONS.contains(lowerPkg) ||
             TrustedAppManager.KNOWN_WEARABLE_COMPANIONS.contains(lowerPkg) ||
-            lowerPkg.contains("wearable") ||
-            lowerPkg.contains("watch") ||
             (lowerPkg.contains("gear") && lowerPkg.contains("plugin")) ||
             lowerPkg.contains("fit3") ||
-            lowerPkg.contains("health") ||
             lowerPkg.startsWith("com.samsung.accessory") ||
+            lowerPkg.startsWith("com.samsung.android.wearable") ||
             lowerPkg.contains("garmin") ||
             lowerPkg.contains("fitbit") ||
-            lowerPkg.contains("polar") ||
+            lowerPkg.contains("polar.polarflow") ||
             lowerPkg.contains("huami") ||
             lowerPkg.contains("amazfit") ||
             lowerPkg.contains("zepp")
@@ -180,18 +178,23 @@ object NotificationListenerAuditor {
         val parsedComponents = parseEnabledListeners(raw)
         if (parsedComponents.isEmpty()) return emptyList()
 
+        val normalizedTrusted = trustedPackages.map { it.lowercase().trim() }.toSet()
         val pm = context.packageManager
         val apps = mutableListOf<NotificationListenerApp>()
 
         for ((pkgName, serviceName) in parsedComponents) {
             if (pkgName.equals(context.packageName, ignoreCase = true)) continue
-            val isTrusted = trustedPackages.contains(pkgName.lowercase().trim())
+            val isTrusted = normalizedTrusted.contains(pkgName.lowercase().trim())
             try {
                 val appInfo = pm.getApplicationInfo(pkgName, 0)
                 val isSystem = (appInfo.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
                 val appName = pm.getApplicationLabel(appInfo).toString()
                 val (riskLevel, riskDesc) = classifyRisk(pkgName, isSystem)
-                val isDeepSleeping = AppDormancyHelper.isAppInDeepSleep(context, pkgName)
+                val isDeepSleeping = AppDormancyHelper.isAppInDeepSleep(
+                    context = context,
+                    packageName = pkgName,
+                    allowBackgroundRestrictedAsDormant = false
+                )
 
                 val finalRiskLevel = if (isDeepSleeping) ListenerRiskLevel.SAFE else riskLevel
                 val finalRiskDesc = if (isDeepSleeping) {

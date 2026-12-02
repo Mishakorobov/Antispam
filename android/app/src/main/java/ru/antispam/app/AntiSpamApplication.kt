@@ -9,6 +9,7 @@ import kotlinx.coroutines.launch
 import ru.antispam.app.data.local.AppDatabase
 import ru.antispam.app.privacy.ClipboardGuardManager
 import ru.antispam.app.security.AntiTamperHelper
+import ru.antispam.app.security.DynamicConfigManager
 import ru.antispam.app.service.ProtectionStatusNotificationManager
 import ru.antispam.app.worker.SyncPoolsWorker
 
@@ -33,10 +34,11 @@ class AntiSpamApplication : Application() {
         // Phase 8.2: Start 2FA Clipboard shredder if enabled in preferences
         ClipboardGuardManager.updateStateFromPreferences(this)
 
-        // Warm up Room database (initializes .createFromAsset if first launch)
+        // Warm up Room database & restore verified DynamicConfig from metadata
         applicationScope.launch {
             try {
                 val db = AppDatabase.getInstance(applicationContext)
+                DynamicConfigManager.loadFromDatabase(db)
                 val count = db.blockedPoolDao().getCount()
                 Log.i(TAG, "Room Database ready. Active blocked pools: $count")
             } catch (e: Exception) {

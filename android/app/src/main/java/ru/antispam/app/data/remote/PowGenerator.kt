@@ -43,6 +43,9 @@ object PowGenerator {
         var nonce = 0L
 
         while (true) {
+            if ((nonce and 0xFFFL) == 0L && Thread.currentThread().isInterrupted) {
+                throw java.util.concurrent.CancellationException("PoW solver interrupted")
+            }
             val challenge = "$cleanPhone:$deviceHash:$timestamp:$nonce"
             md.reset()
             val digest = md.digest(challenge.toByteArray(Charsets.UTF_8))

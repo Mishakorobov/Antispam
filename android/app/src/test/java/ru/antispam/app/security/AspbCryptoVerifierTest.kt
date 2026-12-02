@@ -68,19 +68,21 @@ class AspbCryptoVerifierTest {
 
         val body = v1Payload.copyOfRange(16, v1Payload.size)
 
-        val signer = Ed25519Signer()
-        signer.init(true, privKey)
-        signer.update(body, 0, body.size)
-        val signature = signer.generateSignature()
-
         val v2Header = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
         v2Header.put(magic)
         v2Header.putShort(2.toShort()) // proto_version = 2
         v2Header.putInt(curVer)
         v2Header.putShort(flags)
         v2Header.putInt(reserved)
+        val v2HeaderBytes = v2Header.array()
 
-        return v2Header.array() + signature + body
+        val signedInput = v2HeaderBytes + body
+        val signer = Ed25519Signer()
+        signer.init(true, privKey)
+        signer.update(signedInput, 0, signedInput.size)
+        val signature = signer.generateSignature()
+
+        return v2HeaderBytes + signature + body
     }
 
     @Test
@@ -169,13 +171,38 @@ class AspbCryptoVerifierTest {
     }
 
     @Test
+    fun test_verifyAspbSnapshot_headerTamperingRejected() {
+        val (privKey, pubKey) = generateTestKeypair()
+        val pubHex = AspbCryptoVerifier.bytesToHex(pubKey.encoded)
+
+        val v1 = buildSampleAspbPayload(1, 10, listOf(Triple(79001110000L, 79001110099L, 1.toByte())))
+        val signedV2 = signPayload(v1, privKey)
+
+        // Tamper version field in ASPB v2 header (bytes 6..9) while leaving body & signature intact
+        signedV2[9] = 99.toByte()
+
+        val result = AspbCryptoVerifier.verifyAspbSnapshot(
+            bytes = signedV2,
+            expectedPublicKeyHex = pubHex,
+            allowUnsignedInDebug = false
+        )
+        assertTrue(result is AspbVerificationResult.InvalidSignature)
+        assertFalse(result.isAccepted)
+    }
+
+    @Test
     fun test_verifyAspbSnapshot_unsignedV1Policy() {
         val v1 = buildSampleAspbPayload(1, 10, listOf(Triple(79001110000L, 79001110099L, 1.toByte())))
 
-        // Permitted with anti-rollback check
-        val result = AspbCryptoVerifier.verifyAspbSnapshot(v1)
-        assertTrue(result is AspbVerificationResult.UnsignedFormat)
-        assertTrue(result.isAccepted)
+        // Rejected in release builds (allowUnsignedInDebug = false)
+        val releaseResult = AspbCryptoVerifier.verifyAspbSnapshot(v1, allowUnsignedInDebug = false)
+        assertTrue(releaseResult is AspbVerificationResult.UnsignedFormat)
+        assertFalse(releaseResult.isAccepted)
+
+        // Allowed only in debug builds (allowUnsignedInDebug = true)
+        val debugResult = AspbCryptoVerifier.verifyAspbSnapshot(v1, allowUnsignedInDebug = true)
+        assertTrue(debugResult is AspbVerificationResult.UnsignedFormat)
+        assertTrue(debugResult.isAccepted)
     }
 
     @Test

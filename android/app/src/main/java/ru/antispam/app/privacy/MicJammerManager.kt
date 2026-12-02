@@ -38,6 +38,14 @@ object MicJammerManager {
     private var audioFocusRequest: AudioFocusRequest? = null
     private var jammingJob: Job? = null
 
+    @Volatile
+    var activeAudioSessionId: Int = -1
+        private set
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
+        Log.d(TAG, "AudioFocus changed: $change")
+    }
+
     /**
      * Build protective AudioAttributes with ALLOW_CAPTURE_BY_NONE
      */
@@ -71,16 +79,14 @@ object MicJammerManager {
             val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
                 .setAudioAttributes(audioAttributes)
                 .setAcceptsDelayedFocusGain(false)
-                .setOnAudioFocusChangeListener { change ->
-                    Log.d(TAG, "AudioFocus changed: $change")
-                }
+                .setOnAudioFocusChangeListener(focusChangeListener)
                 .build()
             audioFocusRequest = request
             audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         } else {
             @Suppress("DEPRECATION")
             audioManager.requestAudioFocus(
-                { },
+                focusChangeListener,
                 AudioManager.STREAM_VOICE_CALL,
                 AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
             ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
@@ -109,15 +115,21 @@ object MicJammerManager {
             if (record.state == AudioRecord.STATE_INITIALIZED) {
                 record.startRecording()
                 audioRecord = record
+                activeAudioSessionId = record.audioSessionId
                 _isJamming.value = true
-                Log.i(TAG, "MicJammer ACTIVE: Foreground monopoly established, background listeners receiving silence.")
+                Log.i(TAG, "MicJammer ACTIVE (session=$activeAudioSessionId): Foreground monopoly established, background listeners receiving silence.")
 
                 // Lightweight drain loop: reading and discarding PCM stream
                 jammingJob = CoroutineScope(Dispatchers.IO).launch {
                     val dummyBuffer = ByteArray(1024)
-                    while (isActive && _isJamming.value) {
-                        val read = record.read(dummyBuffer, 0, dummyBuffer.size)
-                        if (read <= 0) break
+                    try {
+                        while (isActive && _isJamming.value) {
+                            val read = record.read(dummyBuffer, 0, dummyBuffer.size)
+                            if (read <= 0) break
+                        }
+                    } finally {
+                        activeAudioSessionId = -1
+                        _isJamming.value = false
                     }
                 }
                 return true
@@ -131,7 +143,21 @@ object MicJammerManager {
             Log.e(TAG, "Failed to start AudioRecord for jamming: ${e.message}", e)
         }
 
+        abandonAudioFocusInternal(audioManager)
+        activeAudioSessionId = -1
+        _isJamming.value = false
         return false
+    }
+
+    private fun abandonAudioFocusInternal(audioManager: AudioManager?) {
+        if (audioManager == null) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
+            audioManager.abandonAudioFocusRequest(audioFocusRequest!!)
+            audioFocusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(focusChangeListener)
+        }
     }
 
     /**
@@ -156,18 +182,11 @@ object MicJammerManager {
             Log.e(TAG, "Error stopping audioRecord: ${e.message}")
         }
         audioRecord = null
+        activeAudioSessionId = -1
 
         // Abandon audio focus
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        if (audioManager != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
-                audioManager.abandonAudioFocusRequest(audioFocusRequest!!)
-                audioFocusRequest = null
-            } else {
-                @Suppress("DEPRECATION")
-                audioManager.abandonAudioFocus { }
-            }
-        }
+        abandonAudioFocusInternal(audioManager)
 
         _isJamming.value = false
         Log.i(TAG, "MicJammer deactivated.")

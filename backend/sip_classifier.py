@@ -30,7 +30,7 @@ SIP_KEYWORDS = [
     "смиттелеком",
 ]
 
-PREFIX_REGEX = re.compile(r'^(ооо|пао|ао|зао|оао|ип)\s+["«\']?|["»\']', re.IGNORECASE)
+PREFIX_REGEX = re.compile(r'^(ооо|пао|ао|зао|оао|ип)\s+["«\']?', re.IGNORECASE)
 
 def clean_operator_name(raw_name: str) -> str:
     """Strip legal form prefixes and quotes to get a clean operator brand."""

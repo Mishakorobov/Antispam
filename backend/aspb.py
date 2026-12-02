@@ -37,7 +37,7 @@ def build_aspb_payload(
     is_full_sync: bool,
     has_more: bool,
     added_records: list[tuple[int, int, int, int]],  # (start: Q, end: Q, category_byte: B, version: I)
-    removed_records: list[tuple[int, int, int]] = None,  # (start: Q, end: Q, version: I)
+    removed_records: list[tuple[int, int, int]] | None = None,  # (start: Q, end: Q, version: I)
     dynamic_config: dict[str, Any] | None = None,
 ) -> bytes:
     """
@@ -139,8 +139,17 @@ def parse_aspb_payload(data: bytes) -> dict[str, Any]:
         except Exception as e:
             raise ValueError(f"Invalid dynamic config JSON: {e}")
 
+    if len(data) < offset + 4:
+        raise ValueError(f"Payload truncated before added_count at offset {offset} (len={len(data)})")
     added_count = struct.unpack(">I", data[offset:offset + 4])[0]
     offset += 4
+
+    added_bytes_needed = added_count * 21
+    if added_bytes_needed > len(data) - offset:
+        raise ValueError(
+            f"Truncated added records: need {added_bytes_needed} bytes for {added_count} items, "
+            f"have {len(data) - offset}"
+        )
 
     added = []
     for _ in range(added_count):
@@ -154,8 +163,17 @@ def parse_aspb_payload(data: bytes) -> dict[str, Any]:
             "version": ver,
         })
 
+    if len(data) < offset + 4:
+        raise ValueError(f"Payload truncated before removed_count at offset {offset} (len={len(data)})")
     removed_count = struct.unpack(">I", data[offset:offset + 4])[0]
     offset += 4
+
+    removed_bytes_needed = removed_count * 20
+    if removed_bytes_needed > len(data) - offset:
+        raise ValueError(
+            f"Truncated removed records: need {removed_bytes_needed} bytes for {removed_count} items, "
+            f"have {len(data) - offset}"
+        )
 
     removed = []
     for _ in range(removed_count):

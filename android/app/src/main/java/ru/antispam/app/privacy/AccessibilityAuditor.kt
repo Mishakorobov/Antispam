@@ -125,6 +125,13 @@ object AccessibilityAuditor {
         context: Context,
         trustedServices: Set<String> = emptySet()
     ): List<AccessibilityServiceApp> {
+        val masterEnabled = try {
+            Settings.Secure.getInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1
+        } catch (_: Exception) {
+            true
+        }
+        if (!masterEnabled) return emptyList()
+
         val raw = try {
             Settings.Secure.getString(context.contentResolver, SETTING_ENABLED_ACCESSIBILITY_SERVICES)
         } catch (e: Exception) {
@@ -135,18 +142,23 @@ object AccessibilityAuditor {
         val parsedComponents = parseEnabledServices(raw)
         if (parsedComponents.isEmpty()) return emptyList()
 
+        val normalizedTrusted = trustedServices.map { it.lowercase().trim() }.toSet()
         val pm = context.packageManager
         val apps = mutableListOf<AccessibilityServiceApp>()
 
         for ((pkgName, serviceName) in parsedComponents) {
             if (pkgName.equals(context.packageName, ignoreCase = true)) continue
-            val isTrusted = trustedServices.contains(pkgName.lowercase().trim())
+            val isTrusted = normalizedTrusted.contains(pkgName.lowercase().trim())
             try {
                 val appInfo = pm.getApplicationInfo(pkgName, 0)
-                val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                val isSystem = (appInfo.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
                 val appName = pm.getApplicationLabel(appInfo).toString()
                 val (riskLevel, riskDesc) = classifyRisk(pkgName, isSystem)
-                val isDeepSleeping = AppDormancyHelper.isAppInDeepSleep(context, pkgName)
+                val isDeepSleeping = AppDormancyHelper.isAppInDeepSleep(
+                    context = context,
+                    packageName = pkgName,
+                    allowBackgroundRestrictedAsDormant = false
+                )
 
                 val finalRiskLevel = if (isDeepSleeping) AccessibilityRiskLevel.SAFE else riskLevel
                 val finalRiskDesc = if (isDeepSleeping) {

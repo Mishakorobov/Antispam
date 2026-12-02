@@ -21,13 +21,12 @@ def get_public_stats(db: Session = Depends(get_db_session)):
         .scalar() or 0
     )
 
-    # Calculate total blocked individual phone numbers
-    active_ranges = (
-        db.query(ActiveBlock.range_start, ActiveBlock.range_end)
+    # Calculate total blocked individual phone numbers via SQL aggregation
+    total_blocked_numbers = (
+        db.query(func.coalesce(func.sum(ActiveBlock.range_end - ActiveBlock.range_start + 1), 0))
         .filter(ActiveBlock.status == "ACTIVE")
-        .all()
+        .scalar() or 0
     )
-    total_blocked_numbers = sum(r[1] - r[0] + 1 for r in active_ranges)
 
     total_registered = db.query(func.count(RegistryRange.id)).scalar() or 0
     whitelist_groups = db.query(ServerWhitelist.group_key).distinct().count()

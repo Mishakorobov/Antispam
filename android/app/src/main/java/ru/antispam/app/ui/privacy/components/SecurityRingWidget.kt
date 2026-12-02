@@ -10,13 +10,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Security
@@ -41,6 +44,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ru.antispam.app.privacy.model.SecurityIssue
@@ -124,21 +129,27 @@ fun SecurityRingWidget(
 
                 // Inner content
                 Column(
+                    modifier = Modifier.padding(horizontal = 24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
                         text = "${report.score}%",
-                        fontSize = 38.sp,
+                        fontSize = 36.sp,
+                        maxLines = 1,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
-                        letterSpacing = (-1).sp
+                        letterSpacing = (-1).sp,
+                        textAlign = TextAlign.Center
                     )
                     Text(
                         text = "ИНДЕКС ЗАЩИТЫ",
-                        fontSize = 11.sp,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                        letterSpacing = 0.5.sp
+                        letterSpacing = 0.4.sp
                     )
                 }
             }
@@ -150,7 +161,8 @@ fun SecurityRingWidget(
                 text = report.statusTitle,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
-                color = themeColor
+                color = themeColor,
+                textAlign = TextAlign.Center
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
@@ -158,6 +170,7 @@ fun SecurityRingWidget(
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
                 lineHeight = 17.sp,
+                textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 8.dp)
             )
 
@@ -169,7 +182,7 @@ fun SecurityRingWidget(
                     onClick = onOneClickRemediate,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp),
+                        .defaultMinSize(minHeight = 52.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (report.score < 50) AppleRed else AppleBlue
                     ),
@@ -186,7 +199,8 @@ fun SecurityRingWidget(
                         Text(
                             text = remediationStatus ?: "Устранение угроз...",
                             fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center
                         )
                     } else {
                         Icon(
@@ -198,7 +212,8 @@ fun SecurityRingWidget(
                         Text(
                             text = "Устранить всё в 1 клик (${report.issues.size})",
                             fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center
                         )
                     }
                 }
@@ -209,7 +224,8 @@ fun SecurityRingWidget(
                     Text(
                         text = "Показать список проблем детально",
                         fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                        textAlign = TextAlign.Center
                     )
                 }
             } else {
@@ -220,7 +236,7 @@ fun SecurityRingWidget(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
                         .background(AppleMintGreen.copy(alpha = 0.12f))
-                        .padding(vertical = 10.dp)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.CheckCircle,
@@ -233,7 +249,8 @@ fun SecurityRingWidget(
                         text = "Все системы защищены • 0 уязвимостей",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = AppleMintGreen
+                        color = AppleMintGreen,
+                        textAlign = TextAlign.Center
                     )
                 }
             }
@@ -260,7 +277,7 @@ fun SecurityRingWidget(
                 )
             },
             text = {
-                Column {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     Text(
                         text = "Устраните найденные уязвимости для достижения 100% защищенности смартфона:",
                         fontSize = 13.sp,

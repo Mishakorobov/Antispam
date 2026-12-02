@@ -173,7 +173,7 @@ object PrivacyScannerHelper {
                 val hasNotificationListener = cleanPkg in enabledListeners
                 val hasAccessibility = cleanPkg in enabledAccessibility
                 val hasQueryAll = (SuperAppInspector.PERM_QUERY_ALL_PACKAGES in reqPerms) && !isSystem
-                val hasOverlay = (PERM_SYSTEM_ALERT_WINDOW in grantedPerms) || (PERM_SYSTEM_ALERT_WINDOW in reqPerms)
+                val hasOverlay = hasOverlayPermission(context, appInfo.uid, pkgName, grantedPerms)
 
                 // Check if the app poses ANY active threat vector
                 val hasAnyThreat = hasPhoneState || hasRecordAudio || hasCallLog || hasCoarseLocation ||
@@ -491,6 +491,29 @@ object PrivacyScannerHelper {
             riskDescription = desc,
             isSystemApp = isSystem
         )
+    }
+
+    private fun hasOverlayPermission(
+        context: Context,
+        uid: Int,
+        packageName: String,
+        grantedPerms: Set<String>
+    ): Boolean {
+        if (PERM_SYSTEM_ALERT_WINDOW !in grantedPerms) {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                try {
+                    val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? android.app.AppOpsManager
+                    val mode = appOps?.unsafeCheckOpNoThrow(
+                        android.app.AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW,
+                        uid,
+                        packageName
+                    )
+                    return mode == android.app.AppOpsManager.MODE_ALLOWED
+                } catch (_: Throwable) {}
+            }
+            return false
+        }
+        return true
     }
 
     /**

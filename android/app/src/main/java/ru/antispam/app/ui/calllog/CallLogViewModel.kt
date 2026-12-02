@@ -156,10 +156,12 @@ class CallLogViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun toggleDeliveryMode() {
-        val context = getApplication<Application>()
-        val currentlyActive = DeliveryModeManager.isDeliveryModeActive(context)
-        DeliveryModeManager.setDeliveryMode(context, !currentlyActive, durationHours = 2)
-        refreshData()
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val currentlyActive = DeliveryModeManager.isDeliveryModeActive(context)
+            DeliveryModeManager.setDeliveryMode(context, !currentlyActive, durationHours = 2)
+            refreshData()
+        }
     }
 
     fun refreshData() {
@@ -242,6 +244,9 @@ class CallLogViewModel(application: Application) : AndroidViewModel(application)
             }
 
             cursor?.use {
+                val whitelistedNumbers = db.localWhitelistDao().getAll().map { entry -> entry.phoneNumber }.toHashSet()
+                val poolCache = HashMap<Long, BlockedPoolEntity?>()
+
                 val numIdx = it.getColumnIndex(CallLog.Calls.NUMBER)
                 val numPresIdx = it.getColumnIndex(CallLog.Calls.NUMBER_PRESENTATION)
                 val dateIdx = it.getColumnIndex(CallLog.Calls.DATE)
@@ -266,8 +271,10 @@ class CallLogViewModel(application: Application) : AndroidViewModel(application)
                     } else {
                         PhoneNormalizer.normalize(rawNum) ?: PhoneNormalizer.normalizeShortCode(rawNum)
                     }
-                    val pool = if (normalized != null) db.blockedPoolDao().getPoolForNumber(normalized) else null
-                    val isWhitelisted = if (normalized != null) db.localWhitelistDao().isWhitelisted(normalized) else false
+                    val pool = if (normalized != null) {
+                        poolCache.getOrPut(normalized) { db.blockedPoolDao().getPoolForNumber(normalized) }
+                    } else null
+                    val isWhitelisted = normalized != null && whitelistedNumbers.contains(normalized)
                     val auditList = selectAuditRecordsForCallLogRow(
                         rawNumber = rawNum,
                         normalizedNumber = normalized,

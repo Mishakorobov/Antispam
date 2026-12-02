@@ -229,8 +229,7 @@ object WearableAlertManager {
  */
 class WearableBunkerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        val action = intent?.action
-        if (action == null || action == WearableAlertManager.ACTION_BUNKER_AND_DROP) {
+        if (intent?.action == WearableAlertManager.ACTION_BUNKER_AND_DROP) {
             WearableAlertManager.onBunkerAndDropTriggered(context)
         }
     }

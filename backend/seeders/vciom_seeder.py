@@ -5,6 +5,7 @@ import httpx
 from sqlalchemy.orm import Session
 from backend.clustering import create_active_block, normalize_incoming_phone
 from backend.config import settings
+from backend.whitelist import is_number_whitelisted
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ def scrape_vciom_numbers_from_web(
     logger.info(f"Connecting to VCIOM portal at {url} to inspect interviewer numbers...")
     try:
         headers = {"User-Agent": settings.user_agent}
-        with httpx.Client(verify=settings.ssl_verify, timeout=timeout, headers=headers) as client:
+        with httpx.Client(verify=settings.get_httpx_verify(), timeout=timeout, headers=headers) as client:
             resp = client.get(url, follow_redirects=True)
             if resp.status_code == 200:
                 extracted = extract_phones_from_html(resp.text)
@@ -81,8 +82,11 @@ def seed_vciom_pools(
     seeded_pools = 0
     total_numbers = 0
 
-    # 1. Seed single numbers
+    # 1. Seed single numbers (skipping any whitelisted entries)
     for phone in sorted(all_single_numbers):
+        is_wl, _ = is_number_whitelisted(phone, session)
+        if is_wl:
+            continue
         block, created = create_active_block(
             range_start=phone,
             range_end=phone,
@@ -90,6 +94,7 @@ def seed_vciom_pools(
             operator_name="ВЦИОМ (Официальные опросы)",
             category="SURVEY_VCIOM",
             session=session,
+            auto_commit=False,
         )
         if block:
             seeded_singles += 1
@@ -104,6 +109,7 @@ def seed_vciom_pools(
             operator_name="ВЦИОМ (Официальные опросы)",
             category="SURVEY_VCIOM",
             session=session,
+            auto_commit=False,
         )
         if block:
             seeded_pools += 1

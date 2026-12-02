@@ -12,14 +12,14 @@ enum class CertificateRiskLevel {
     CRITICAL,
 
     /**
-     * Known local filtering CA (e.g., AdGuard, local proxy) installed by the user.
-     */
-    MEDIUM,
-
-    /**
      * National / Regional Root CA (e.g., Минцифры / Russian Trusted Root CA).
      */
-    WARNING
+    WARNING,
+
+    /**
+     * Known local filtering CA (e.g., AdGuard, local proxy) installed by the user.
+     */
+    MEDIUM
 }
 
 /**

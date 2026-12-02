@@ -12,6 +12,7 @@ import java.security.MessageDigest
 import java.security.cert.Certificate
 import java.security.cert.X509Certificate
 import java.util.Date
+import javax.security.auth.x500.X500Principal
 
 /**
  * CertificateGuardManager: Inspects the AndroidCAStore KeyStore for user-installed Root CAs.
@@ -43,9 +44,15 @@ object CertificateGuardManager {
     }
 
     private fun extractAttribute(dn: String, attribute: String): String? {
-        val regex = Regex("""(?:^|,\s*)$attribute=(?:"([^"]*)"|([^,]+))""", RegexOption.IGNORE_CASE)
-        val match = regex.find(dn)
-        return match?.let { it.groups[1]?.value ?: it.groups[2]?.value }?.trim()?.trim('"', '\'')
+        val regex = Regex("""(?:^|(?<!\\),\s*)$attribute=(?:"((?:[^"\\]|\\.)*)"|((?:[^,\\]|\\.)+))""", RegexOption.IGNORE_CASE)
+        val match = regex.find(dn) ?: return null
+        val rawVal = match.groups[1]?.value ?: match.groups[2]?.value ?: return null
+        return rawVal
+            .replace("\\,", ",")
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .trim()
+            .trim('"', '\'')
     }
 
     /**
@@ -117,8 +124,8 @@ object CertificateGuardManager {
      * Parses an X509Certificate instance into a domain model.
      */
     fun parseX509Certificate(alias: String, cert: X509Certificate): UserInstalledCertificate {
-        val subjectDn = cert.subjectDN?.name ?: ""
-        val issuerDn = cert.issuerDN?.name ?: ""
+        val subjectDn = cert.subjectX500Principal?.getName(X500Principal.RFC2253) ?: ""
+        val issuerDn = cert.issuerX500Principal?.getName(X500Principal.RFC2253) ?: ""
         val (cn, org) = extractCnAndOrg(subjectDn)
 
         val validFrom = cert.notBefore
@@ -175,6 +182,7 @@ object CertificateGuardManager {
     /**
      * Inspects AndroidCAStore on live Android devices.
      */
+    @Suppress("UNUSED_PARAMETER")
     fun inspectUserCertificates(context: Context): List<UserInstalledCertificate> {
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_CA_STORE)

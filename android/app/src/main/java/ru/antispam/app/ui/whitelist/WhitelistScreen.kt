@@ -1,5 +1,11 @@
 package ru.antispam.app.ui.whitelist
 
+import android.app.Activity
+import android.content.Intent
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -13,8 +19,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Delete
@@ -38,23 +46,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.antispam.app.data.remote.dto.WhitelistGroupDto
+import ru.antispam.app.privacy.FamilyLockManager
 import ru.antispam.app.ui.components.AppleGroupedCard
 import ru.antispam.app.ui.components.AppleHairlineDivider
 import ru.antispam.app.ui.components.AppleSegmentedControl
 import ru.antispam.app.ui.theme.AppleBlue
 import ru.antispam.app.ui.theme.AppleMintGreen
 import ru.antispam.app.ui.theme.AppleOrange
+import ru.antispam.app.util.PhoneNormalizer
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -63,7 +76,96 @@ fun WhitelistScreen(
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    var showAddDialog by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingActionKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var showNoSecurityDialog by rememberSaveable { mutableStateOf(false) }
+
+    val executePendingAction: (String) -> Unit = { key ->
+        when {
+            key.startsWith("DISABLE_GROUP:") -> {
+                val groupKey = key.removePrefix("DISABLE_GROUP:")
+                viewModel.toggleServerGroup(groupKey, false)
+            }
+            key.startsWith("REMOVE_LOCAL:") -> {
+                key.removePrefix("REMOVE_LOCAL:").toLongOrNull()?.let { num ->
+                    viewModel.removeLocalNumber(num)
+                }
+            }
+        }
+    }
+
+    val authLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val actionKey = pendingActionKey
+        pendingActionKey = null
+        if (result.resultCode == Activity.RESULT_OK && actionKey != null) {
+            executePendingAction(actionKey)
+        } else {
+            Toast.makeText(context, "Подтверждение отклонено: белый список защищён", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val requestAuthAction: (String, String) -> Unit = { title, actionKey ->
+        if (!FamilyLockManager.isDeviceSecure(context)) {
+            pendingActionKey = null
+            showNoSecurityDialog = true
+        } else {
+            val intent = FamilyLockManager.createConfirmDeviceCredentialIntent(
+                context = context,
+                title = "Семейный замок: $title",
+                description = "Для изменения защищённых списков подтвердите личность PIN-кодом или отпечатком"
+            )
+            if (intent != null) {
+                pendingActionKey = actionKey
+                authLauncher.launch(intent)
+            } else {
+                pendingActionKey = null
+                showNoSecurityDialog = true
+            }
+        }
+    }
+
+    if (showNoSecurityDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                pendingActionKey = null
+                showNoSecurityDialog = false
+            },
+            title = { Text(text = "Требуется блокировка экрана", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(text = "«Семейный замок» активен, но системный PIN/пароль или биометрия не настроены. Включите блокировку экрана в настройках Android.")
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingActionKey = null
+                        showNoSecurityDialog = false
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+                        } catch (_: Exception) {
+                            Toast.makeText(context, "Откройте Настройки → Безопасность", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                ) {
+                    Text("Настройки безопасности", color = AppleBlue, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingActionKey = null
+                        showNoSecurityDialog = false
+                    }
+                ) {
+                    Text("Закрыть", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                }
+            }
+        )
+    }
 
     Scaffold(
         topBar = {
@@ -127,7 +229,14 @@ fun WhitelistScreen(
                             ServerGroupRow(
                                 group = group,
                                 onToggle = { enable ->
-                                    viewModel.toggleServerGroup(group.groupKey, enable)
+                                    if (state.isFamilyLockEnabled && !enable) {
+                                        requestAuthAction(
+                                            "Отключение иммунитета ${group.groupKey}",
+                                            "DISABLE_GROUP:${group.groupKey}"
+                                        )
+                                    } else {
+                                        viewModel.toggleServerGroup(group.groupKey, enable)
+                                    }
                                 }
                             )
                             if (index < state.serverGroups.lastIndex) {
@@ -159,10 +268,11 @@ fun WhitelistScreen(
                     }
                 }
 
-                if (!state.errorMessage.isNullOrBlank()) {
+                val errorMsg = state.errorMessage
+                if (!errorMsg.isNullOrBlank()) {
                     item {
                         Text(
-                            text = state.errorMessage!!,
+                            text = errorMsg,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
@@ -212,7 +322,18 @@ fun WhitelistScreen(
                                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
                                         )
                                     }
-                                    IconButton(onClick = { viewModel.removeLocalNumber(entry.phoneNumber) }) {
+                                    IconButton(
+                                        onClick = {
+                                            if (state.isFamilyLockEnabled) {
+                                                requestAuthAction(
+                                                    "Удаление доверенного номера",
+                                                    "REMOVE_LOCAL:${entry.phoneNumber}"
+                                                )
+                                            } else {
+                                                viewModel.removeLocalNumber(entry.phoneNumber)
+                                            }
+                                        }
+                                    ) {
                                         Icon(
                                             Icons.Rounded.Delete,
                                             contentDescription = "Удалить",
@@ -312,6 +433,7 @@ private fun AddNumberDialog(
 ) {
     var phoneInput by remember { mutableStateOf("") }
     var labelInput by remember { mutableStateOf("") }
+    var validationError by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -319,13 +441,19 @@ private fun AddNumberDialog(
             Text("Добавить в белый список", fontWeight = FontWeight.Bold)
         },
         text = {
-            Column {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 OutlinedTextField(
                     value = phoneInput,
-                    onValueChange = { phoneInput = it },
+                    onValueChange = {
+                        phoneInput = it
+                        validationError = null
+                    },
                     label = { Text("Номер телефона") },
                     placeholder = { Text("+7 (900) 123-45-67") },
                     singleLine = true,
+                    isError = validationError != null,
+                    supportingText = validationError?.let { err -> { Text(err) } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -342,7 +470,15 @@ private fun AddNumberDialog(
         },
         confirmButton = {
             Button(
-                onClick = { if (phoneInput.isNotBlank()) onAdd(phoneInput, labelInput) },
+                onClick = {
+                    val normalized = PhoneNormalizer.normalize(phoneInput)
+                        ?: PhoneNormalizer.normalizeShortCode(phoneInput)
+                    if (normalized == null) {
+                        validationError = "Введите корректный номер (например, +79991234567 или 900)"
+                    } else {
+                        onAdd(phoneInput, labelInput)
+                    }
+                },
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = AppleBlue)
             ) {

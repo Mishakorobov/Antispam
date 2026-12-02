@@ -8,6 +8,7 @@ import android.os.Build
 import android.telephony.PhoneStateListener
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
+import android.util.Log
 import ru.antispam.app.privacy.model.CallForwardingReport
 import ru.antispam.app.privacy.model.CallForwardingRule
 import ru.antispam.app.privacy.model.CallForwardingType
@@ -33,8 +34,17 @@ object CallForwardingAuditor {
     const val KEY_CF_LAST_RESET_TS = "cf_last_reset_timestamp"
     const val KEY_CF_MANUAL_CLEAN = "cf_manual_clean_confirmed"
 
+    private const val TAG = "CallForwardingAuditor"
+
     @Volatile
     var sharedPreferencesProvider: ((Context) -> SharedPreferences)? = null
+
+    @Volatile
+    private var activeTelephonyCallback: Any? = null
+
+    @Suppress("DEPRECATION")
+    @Volatile
+    private var activePhoneStateListener: PhoneStateListener? = null
 
     private fun getPrefs(context: Context): SharedPreferences {
         return sharedPreferencesProvider?.invoke(context)
@@ -125,7 +135,7 @@ object CallForwardingAuditor {
             hasActiveForwarding = hasForwarding,
             riskLevel = riskLevel,
             activeRules = rules,
-            lastAuditTimestamp = if (lastAuditTs > 0L) lastAuditTs else System.currentTimeMillis(),
+            lastAuditTimestamp = lastAuditTs,
             lastResetTimestamp = lastResetTs,
             summary = summary
         )
@@ -160,34 +170,66 @@ object CallForwardingAuditor {
      * Wrapped defensively against OEM quirks or missing permissions.
      */
     fun registerTelephonyListener(context: Context, onIndicatorChanged: (Boolean) -> Unit = {}): Boolean {
+        val appContext = context.applicationContext ?: context
+        unregisterTelephonyListener(appContext)
         return try {
-            val telephonyManager = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            val telephonyManager = appContext.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
                 ?: return false
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val callback = object : TelephonyCallback(), TelephonyCallback.CallForwardingIndicatorListener {
                     override fun onCallForwardingIndicatorChanged(cfi: Boolean) {
-                        updateCarrierIndicator(context, cfi)
+                        updateCarrierIndicator(appContext, cfi)
                         onIndicatorChanged(cfi)
                     }
                 }
-                telephonyManager.registerTelephonyCallback(context.mainExecutor, callback)
+                telephonyManager.registerTelephonyCallback(appContext.mainExecutor, callback)
+                activeTelephonyCallback = callback
                 true
             } else {
                 @Suppress("DEPRECATION")
                 val listener = object : PhoneStateListener() {
                     @Deprecated("Deprecated in Java")
                     override fun onCallForwardingIndicatorChanged(cfi: Boolean) {
-                        updateCarrierIndicator(context, cfi)
+                        updateCarrierIndicator(appContext, cfi)
                         onIndicatorChanged(cfi)
                     }
                 }
                 @Suppress("DEPRECATION")
                 telephonyManager.listen(listener, PhoneStateListener.LISTEN_CALL_FORWARDING_INDICATOR)
+                activePhoneStateListener = listener
                 true
             }
-        } catch (_: Exception) {
+        } catch (se: SecurityException) {
+            Log.w(TAG, "READ_PHONE_STATE missing for CallForwarding listener: ${se.message}")
             false
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register CallForwarding listener: ${e.message}")
+            false
+        }
+    }
+
+    fun unregisterTelephonyListener(context: Context) {
+        val appContext = context.applicationContext ?: context
+        val telephonyManager = appContext.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val cb = activeTelephonyCallback as? TelephonyCallback
+                if (cb != null) {
+                    telephonyManager.unregisterTelephonyCallback(cb)
+                    activeTelephonyCallback = null
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val listener = activePhoneStateListener
+                if (listener != null) {
+                    @Suppress("DEPRECATION")
+                    telephonyManager.listen(listener, PhoneStateListener.LISTEN_NONE)
+                    activePhoneStateListener = null
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error unregistering CallForwarding listener: ${e.message}")
         }
     }
 }

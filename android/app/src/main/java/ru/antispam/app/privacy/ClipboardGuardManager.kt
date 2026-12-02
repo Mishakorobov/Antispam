@@ -75,6 +75,7 @@ object ClipboardGuardManager {
     /**
      * Phase 11.4: Silently increments the shredded OTP counter in SharedPreferences.
      */
+    @Synchronized
     fun incrementShreddedOtpCount(context: Context): Int {
         val prefs = getPrefs(context)
         val current = prefs.getInt(KEY_SHREDDED_OTP_COUNT, 0)
@@ -118,6 +119,7 @@ object ClipboardGuardManager {
     /**
      * Phase 12.4: Increments sanitized links counter.
      */
+    @Synchronized
     fun incrementSanitizedLinksCount(context: Context): Int {
         val prefs = getPrefs(context)
         val current = prefs.getInt(KEY_SANITIZED_LINKS_COUNT, 0)
@@ -142,9 +144,12 @@ object ClipboardGuardManager {
         _phishingLinkAlert.value = null
     }
 
+    @Volatile
     private var lastSanitizedClip: String? = null
 
+    @Volatile
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+    private val shredJobLock = Any()
     internal var activeShredJob: Job? = null
     private val guardScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
@@ -201,20 +206,22 @@ object ClipboardGuardManager {
             return null
         }
 
-        activeShredJob?.cancel()
-        val job = guardScope.launch {
-            Log.i(TAG, "OTP/2FA code detected in clipboard. Scheduling auto-shred in ${delayMs / 1000}s...")
-            delay(delayMs)
-            try {
-                onShred()
-                Log.i(TAG, "Clipboard successfully shredded! Primary clip cleared.")
-                _lastShreddedEvent.value = "🔒 Одноразовый код стерт из буфера обмена в целях безопасности."
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to clear clipboard: ${e.message}", e)
+        synchronized(shredJobLock) {
+            activeShredJob?.cancel()
+            val job = guardScope.launch {
+                Log.i(TAG, "OTP/2FA code detected in clipboard. Scheduling auto-shred in ${delayMs / 1000}s...")
+                delay(delayMs)
+                try {
+                    onShred()
+                    Log.i(TAG, "Clipboard successfully shredded! Primary clip cleared.")
+                    _lastShreddedEvent.value = "🔒 Одноразовый код стерт из буфера обмена в целях безопасности."
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to clear clipboard: ${e.message}", e)
+                }
             }
+            activeShredJob = job
+            return job
         }
-        activeShredJob = job
-        return job
     }
 
     /**
@@ -260,7 +267,8 @@ object ClipboardGuardManager {
      * Starts clipboard monitoring.
      */
     fun startGuard(context: Context) {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val appContext = context.applicationContext ?: context
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         if (clipListener != null) return
 
         val listener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -269,7 +277,7 @@ object ClipboardGuardManager {
                 if (clip != null && clip.itemCount > 0) {
                     val text = clip.getItemAt(0).text?.toString()
                     processClipText(
-                        context = context,
+                        context = appContext,
                         text = text,
                         onShredOtp = {
                             Handler(Looper.getMainLooper()).post {
@@ -279,7 +287,7 @@ object ClipboardGuardManager {
                                     } else {
                                         clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
                                     }
-                                    val count = incrementShreddedOtpCount(context)
+                                    val count = incrementShreddedOtpCount(appContext)
                                     Log.i(TAG, "Silent shred completed. Total shredded 2FA OTPs: $count")
                                 } catch (_: Exception) {}
                             }
@@ -311,13 +319,14 @@ object ClipboardGuardManager {
      */
     fun inspectCurrentClipboardOnForeground(context: Context) {
         if (!_isGuarding.value) return
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val appContext = context.applicationContext ?: context
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         try {
             val clip = clipboard.primaryClip
             if (clip != null && clip.itemCount > 0) {
                 val text = clip.getItemAt(0).text?.toString()
                 processClipText(
-                    context = context,
+                    context = appContext,
                     text = text,
                     onShredOtp = {
                         Handler(Looper.getMainLooper()).post {
@@ -327,7 +336,7 @@ object ClipboardGuardManager {
                                 } else {
                                     clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
                                 }
-                                val count = incrementShreddedOtpCount(context)
+                                val count = incrementShreddedOtpCount(appContext)
                                 Log.i(TAG, "Foreground shred completed. Total shredded 2FA OTPs: $count")
                             } catch (_: Exception) {}
                         }
@@ -351,13 +360,16 @@ object ClipboardGuardManager {
      * Stops clipboard monitoring and cancels pending shred jobs.
      */
     fun stopGuard(context: Context) {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val appContext = context.applicationContext ?: context
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipListener?.let {
             clipboard?.removePrimaryClipChangedListener(it)
             clipListener = null
         }
-        activeShredJob?.cancel()
-        activeShredJob = null
+        synchronized(shredJobLock) {
+            activeShredJob?.cancel()
+            activeShredJob = null
+        }
         lastSanitizedClip = null
         _isGuarding.value = false
         Log.i(TAG, "ClipboardGuard stopped.")
@@ -369,8 +381,7 @@ object ClipboardGuardManager {
     fun updateStateFromPreferences(context: Context) {
         getShreddedOtpCount(context)
         getSanitizedLinksCount(context)
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val enabled = prefs.getBoolean(KEY_CLIPBOARD_GUARD_ENABLED, true)
+        val enabled = getPrefs(context).getBoolean(KEY_CLIPBOARD_GUARD_ENABLED, true)
         if (enabled) {
             startGuard(context)
         } else {

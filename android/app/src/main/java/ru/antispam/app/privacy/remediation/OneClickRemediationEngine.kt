@@ -9,8 +9,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ru.antispam.app.data.local.AppDatabase
 import ru.antispam.app.data.repository.SyncRepository
+import ru.antispam.app.data.repository.SyncResult
 import ru.antispam.app.privacy.AccessibilityAuditor
-import ru.antispam.app.privacy.AppDormancyHelper
 import ru.antispam.app.privacy.CallForwardingAuditor
 import ru.antispam.app.privacy.CellularSecurityAuditor
 import ru.antispam.app.privacy.CertificateGuardManager
@@ -19,7 +19,7 @@ import ru.antispam.app.privacy.GeoTriangulationAuditor
 import ru.antispam.app.privacy.MicGuardService
 import ru.antispam.app.privacy.NotificationListenerAuditor
 import ru.antispam.app.privacy.PrivacyRiskLevel
-import ru.antispam.app.privacy.SuperAppInspector
+import ru.antispam.app.privacy.PrivacyScannerHelper
 import ru.antispam.app.privacy.TrustedAppManager
 import ru.antispam.app.privacy.VpnMaskingHelper
 import ru.antispam.app.privacy.model.AccessibilityRiskLevel
@@ -27,7 +27,6 @@ import ru.antispam.app.privacy.model.ListenerRiskLevel
 import ru.antispam.app.privacy.model.SecurityIssue
 import ru.antispam.app.privacy.model.SecurityIssueSeverity
 import ru.antispam.app.privacy.model.SecurityIssueType
-import ru.antispam.app.privacy.model.SuperAppRiskLevel
 import ru.antispam.app.privacy.model.TriangulationRiskLevel
 import ru.antispam.app.ui.privacy.PrivacyShieldUiState
 import ru.antispam.app.worker.SyncPoolsWorker
@@ -53,7 +52,7 @@ object OneClickRemediationEngine {
         val guided = mutableListOf<RemediationStep>()
         val isRoot = PrivilegedRemediationExecutor.isRootAvailable()
 
-        var currentScore = state.securityScoreReport?.score ?: 0
+        val currentScore = state.securityScoreReport?.score ?: 0
         var scoreGain = 0
 
         for (issue in issues) {
@@ -137,50 +136,52 @@ object OneClickRemediationEngine {
                         it.riskLevel == ListenerRiskLevel.HIGH && !it.isTrusted && !it.isDeepSleeping
                     }
 
-                    if (isRoot) {
-                        // Privileged root path: can be silently revoked in background
-                        for (listener in rogueListeners) {
-                            automated.add(
-                                RemediationStep(
-                                    id = "root_listener_${listener.packageName}",
-                                    issueType = issue.type,
-                                    actionType = RemediationActionType.SYSTEM_REVOKE_NOTIFICATION_LISTENER,
-                                    title = "Отзыв шпиона шторки (Root)",
-                                    description = "Тихое отключение доступа к уведомлениям для ${listener.appName}",
-                                    instruction = "Фоновый отзыв прав через Root Shell",
-                                    actionLabel = "Отозвать тихо",
-                                    severity = issue.severity,
-                                    scoreImpact = issue.scoreDeduction,
-                                    isAutoFixable = true,
-                                    targetPackage = listener.packageName,
-                                    targetAppName = listener.appName
+                    if (rogueListeners.isNotEmpty()) {
+                        if (isRoot) {
+                            // Privileged root path: can be silently revoked in background
+                            for (listener in rogueListeners) {
+                                automated.add(
+                                    RemediationStep(
+                                        id = "root_listener_${listener.packageName}",
+                                        issueType = issue.type,
+                                        actionType = RemediationActionType.SYSTEM_REVOKE_NOTIFICATION_LISTENER,
+                                        title = "Отзыв шпиона шторки (Root)",
+                                        description = "Тихое отключение доступа к уведомлениям для ${listener.appName}",
+                                        instruction = "Фоновый отзыв прав через Root Shell",
+                                        actionLabel = "Отозвать тихо",
+                                        severity = issue.severity,
+                                        scoreImpact = issue.scoreDeduction,
+                                        isAutoFixable = true,
+                                        targetPackage = listener.packageName,
+                                        targetAppName = listener.serviceName
+                                    )
                                 )
-                            )
+                            }
+                        } else {
+                            // Standard guided wizard path
+                            for (listener in rogueListeners) {
+                                guided.add(
+                                    RemediationStep(
+                                        id = "guided_listener_${listener.packageName}",
+                                        issueType = issue.type,
+                                        actionType = RemediationActionType.SYSTEM_REVOKE_NOTIFICATION_LISTENER,
+                                        title = "Шпион шторки: ${listener.appName}",
+                                        description = "Приложение может читать ваши СМС-коды банков и 2FA",
+                                        instruction = "В открывшемся окне One UI найдите '${listener.appName}' и выключите тумблер доступа к уведомлениям.",
+                                        actionLabel = "Перейти и выключить",
+                                        severity = issue.severity,
+                                        scoreImpact = issue.scoreDeduction,
+                                        isAutoFixable = false,
+                                        targetPackage = listener.packageName,
+                                        targetAppName = listener.appName,
+                                        intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    )
+                                )
+                            }
                         }
                         scoreGain += issue.scoreDeduction
-                    } else {
-                        // Standard guided wizard path
-                        for (listener in rogueListeners) {
-                            guided.add(
-                                RemediationStep(
-                                    id = "guided_listener_${listener.packageName}",
-                                    issueType = issue.type,
-                                    actionType = RemediationActionType.SYSTEM_REVOKE_NOTIFICATION_LISTENER,
-                                    title = "Шпион шторки: ${listener.appName}",
-                                    description = "Приложение может читать ваши СМС-коды банков и 2FA",
-                                    instruction = "В открывшемся окне One UI найдите '${listener.appName}' и выключите тумблер доступа к уведомлениям.",
-                                    actionLabel = "Перейти и выключить",
-                                    severity = issue.severity,
-                                    scoreImpact = issue.scoreDeduction,
-                                    isAutoFixable = false,
-                                    targetPackage = listener.packageName,
-                                    targetAppName = listener.appName,
-                                    intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    }
-                                )
-                            )
-                        }
                     }
                 }
 
@@ -216,6 +217,9 @@ object OneClickRemediationEngine {
                             )
                         )
                     }
+                    if (rogueServices.isNotEmpty()) {
+                        scoreGain += issue.scoreDeduction
+                    }
                 }
 
                 SecurityIssueType.CALL_FORWARDING_ACTIVE -> {
@@ -236,6 +240,7 @@ object OneClickRemediationEngine {
                             }
                         )
                     )
+                    scoreGain += issue.scoreDeduction
                 }
 
                 SecurityIssueType.CELLULAR_2G_DOWNGRADE_ACTIVE -> {
@@ -256,6 +261,7 @@ object OneClickRemediationEngine {
                             }
                         )
                     )
+                    scoreGain += issue.scoreDeduction
                 }
 
                 SecurityIssueType.MITM_ROOT_CA_DETECTED -> {
@@ -276,32 +282,56 @@ object OneClickRemediationEngine {
                             }
                         )
                     )
+                    scoreGain += issue.scoreDeduction
                 }
 
                 SecurityIssueType.STEALTH_GEO_DETECTED -> {
                     val trackers = state.triangulationApps.filter {
-                        it.riskLevel == TriangulationRiskLevel.CRITICAL && !it.isDeepSleeping
+                        (it.riskLevel == TriangulationRiskLevel.CRITICAL || it.riskLevel == TriangulationRiskLevel.HIGH) &&
+                            !it.isDeepSleeping && !it.isTrusted
                     }
-                    val targetPkg = trackers.firstOrNull()?.packageName
 
-                    guided.add(
-                        RemediationStep(
-                            id = "guided_stealth_geo",
-                            issueType = issue.type,
-                            actionType = RemediationActionType.SYSTEM_RESTRICT_LOCATION,
-                            title = "Ограничение скрытой триангуляции",
-                            description = "Приложения собирают координаты через Wi-Fi BSSID и вышки связи без включенного GPS",
-                            instruction = "Отзовите доступ к местоположению у подозрительных программ или отключите сканирование сетей Wi-Fi в настройках геолокации.",
-                            actionLabel = "Настроить геопозицию",
-                            severity = issue.severity,
-                            scoreImpact = issue.scoreDeduction,
-                            isAutoFixable = false,
-                            targetPackage = targetPkg,
-                            intent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
+                    if (isRoot && trackers.isNotEmpty()) {
+                        for (tracker in trackers) {
+                            automated.add(
+                                RemediationStep(
+                                    id = "root_geo_${tracker.packageName}",
+                                    issueType = issue.type,
+                                    actionType = RemediationActionType.SYSTEM_RESTRICT_LOCATION,
+                                    title = "Отзыв геолокации (Root): ${tracker.appName}",
+                                    description = "Тихое ограничение фоновой триангуляции без GPS",
+                                    instruction = "Отзыв ACCESS_FINE_LOCATION и ACCESS_COARSE_LOCATION через Root Shell",
+                                    actionLabel = "Ограничить тихо",
+                                    severity = issue.severity,
+                                    scoreImpact = issue.scoreDeduction,
+                                    isAutoFixable = true,
+                                    targetPackage = tracker.packageName,
+                                    targetAppName = tracker.appName
+                                )
+                            )
+                        }
+                    } else {
+                        val targetPkg = trackers.firstOrNull()?.packageName
+                        guided.add(
+                            RemediationStep(
+                                id = "guided_stealth_geo",
+                                issueType = issue.type,
+                                actionType = RemediationActionType.SYSTEM_RESTRICT_LOCATION,
+                                title = "Ограничение скрытой триангуляции",
+                                description = "Приложения собирают координаты через Wi-Fi BSSID и вышки связи без включенного GPS",
+                                instruction = "Отзовите доступ к местоположению у подозрительных программ или отключите сканирование сетей Wi-Fi в настройках геолокации.",
+                                actionLabel = "Настроить геопозицию",
+                                severity = issue.severity,
+                                scoreImpact = issue.scoreDeduction,
+                                isAutoFixable = false,
+                                targetPackage = targetPkg,
+                                intent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
                         )
-                    )
+                    }
+                    scoreGain += issue.scoreDeduction
                 }
 
                 SecurityIssueType.ROOT_OR_HOOK_ENVIRONMENT -> {
@@ -311,7 +341,8 @@ object OneClickRemediationEngine {
                 SecurityIssueType.UNTRUSTED_APP_THREATS -> {
                     val untrustedApps = state.scannedApps.filter {
                         (it.riskLevel == PrivacyRiskLevel.CRITICAL || it.riskLevel == PrivacyRiskLevel.HIGH) &&
-                                !it.isDeepSleeping
+                            !it.isDeepSleeping &&
+                            !TrustedAppManager.isAppTrusted(context, it.packageName)
                     }
                     for (app in untrustedApps) {
                         guided.add(
@@ -336,14 +367,23 @@ object OneClickRemediationEngine {
                             )
                         )
                     }
+                    if (untrustedApps.isNotEmpty()) {
+                        scoreGain += issue.scoreDeduction
+                    }
                 }
             }
         }
 
-        // Sort guided steps by severity: CRITICAL first, then HIGH, then MEDIUM
+        // Sort guided steps by explicit severity rank: CRITICAL -> HIGH -> MEDIUM -> INFO
         val sortedGuided = guided.sortedWith(
-            compareBy<RemediationStep> { it.severity.ordinal }
-                .thenByDescending { it.scoreImpact }
+            compareBy<RemediationStep> {
+                when (it.severity) {
+                    SecurityIssueSeverity.CRITICAL -> 0
+                    SecurityIssueSeverity.HIGH -> 1
+                    SecurityIssueSeverity.MEDIUM -> 2
+                    SecurityIssueSeverity.INFO -> 3
+                }
+            }.thenByDescending { it.scoreImpact }
         )
 
         val projected = (currentScore + scoreGain).coerceIn(0, 100)
@@ -364,24 +404,27 @@ object OneClickRemediationEngine {
         automatedSteps: List<RemediationStep>,
         db: AppDatabase,
         onProgress: (stepTitle: String, completed: Int, total: Int) -> Unit
-    ): Boolean = withContext(Dispatchers.IO) {
+    ): BatchAutoFixResult = withContext(Dispatchers.IO) {
         val total = automatedSteps.size
         var completed = 0
+        var succeeded = 0
+        var failed = 0
 
         for (step in automatedSteps) {
             onProgress(step.title, completed, total)
-            try {
+            val stepOk = try {
                 when (step.actionType) {
                     RemediationActionType.INTERNAL_SYNC_REGISTRY -> {
                         val repository = SyncRepository(db = db, context = context)
                         val deviceHash = SyncPoolsWorker.getOrCreateDeviceHash(context)
-                        repository.synchronize(deviceHash)
+                        repository.synchronize(deviceHash) !is SyncResult.Failure
                     }
 
                     RemediationActionType.INTERNAL_ENABLE_MIC_GUARD -> {
                         val prefs = context.getSharedPreferences("antispam_privacy_prefs", Context.MODE_PRIVATE)
                         prefs.edit().putBoolean("mic_guard_enabled", true).apply()
                         MicGuardService.startGuard(context)
+                        true
                     }
 
                     RemediationActionType.INTERNAL_ENABLE_CLIPBOARD_GUARD -> {
@@ -389,18 +432,22 @@ object OneClickRemediationEngine {
                         prefs.edit().putBoolean(ClipboardGuardManager.KEY_CLIPBOARD_GUARD_ENABLED, true).apply()
                         ClipboardGuardManager.startGuard(context)
                         ClipboardGuardManager.updateStateFromPreferences(context)
+                        true
                     }
 
                     RemediationActionType.INTERNAL_COPY_VPN_CONFIG -> {
                         val detectedVpn = VpnMaskingHelper.detectInstalledVpnClient(context)
                         val format = detectedVpn?.first ?: ru.antispam.app.privacy.VpnClientFormat.V2RAYTUN
-                        VpnMaskingHelper.copyConfigToClipboard(context, format)
+                        val copiedCount = VpnMaskingHelper.copyConfigToClipboardAsync(context, format)
+                        copiedCount > 0
                     }
 
                     RemediationActionType.SYSTEM_REVOKE_NOTIFICATION_LISTENER -> {
                         val pkg = step.targetPackage
                         if (!pkg.isNullOrBlank()) {
-                            PrivilegedRemediationExecutor.revokeNotificationListener(pkg)
+                            PrivilegedRemediationExecutor.revokeNotificationListener(pkg, step.targetAppName)
+                        } else {
+                            false
                         }
                     }
 
@@ -408,19 +455,23 @@ object OneClickRemediationEngine {
                         val pkg = step.targetPackage
                         if (!pkg.isNullOrBlank()) {
                             PrivilegedRemediationExecutor.revokeLocationPermissions(pkg)
+                        } else {
+                            false
                         }
                     }
 
-                    else -> {}
+                    else -> false
                 }
             } catch (e: Throwable) {
                 Log.e(TAG, "Failed executing automated step ${step.id}: ${e.message}")
+                false
             }
+            if (stepOk) succeeded++ else failed++
             completed++
             onProgress(step.title, completed, total)
         }
 
-        return@withContext true
+        return@withContext BatchAutoFixResult(total = total, succeeded = succeeded, failed = failed)
     }
 
     /**
@@ -476,7 +527,15 @@ object OneClickRemediationEngine {
 
                 RemediationActionType.SYSTEM_MANAGE_PERMISSIONS -> {
                     val pkg = step.targetPackage ?: return true
-                    TrustedAppManager.isAppTrusted(context, pkg)
+                    if (TrustedAppManager.isAppTrusted(context, pkg)) {
+                        return true
+                    }
+                    val remainingThreat = PrivacyScannerHelper.scanInstalledApps(context).any {
+                        it.packageName.equals(pkg, ignoreCase = true) &&
+                            (it.riskLevel == PrivacyRiskLevel.CRITICAL || it.riskLevel == PrivacyRiskLevel.HIGH) &&
+                            !it.isDeepSleeping
+                    }
+                    !remainingThreat
                 }
 
                 else -> true

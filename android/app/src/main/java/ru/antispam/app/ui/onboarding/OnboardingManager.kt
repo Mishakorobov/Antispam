@@ -1,8 +1,10 @@
 package ru.antispam.app.ui.onboarding
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.widget.Toast
 
 /**
  * OnboardingManager:
@@ -88,6 +90,12 @@ object OnboardingManager {
      */
     fun shareManifest(context: Context) {
         val intent = createShareIntent()
-        context.startActivity(intent)
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, "Не найдено приложение для отправки текста", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+            Toast.makeText(context, "Не удалось открыть меню отправки", Toast.LENGTH_SHORT).show()
+        }
     }
 }

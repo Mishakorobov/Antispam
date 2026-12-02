@@ -55,7 +55,7 @@ def test_sync_pipeline_and_lookup():
 
     try:
         # Run pipeline with the synthetic file
-        res = run_sync_pipeline(specific_files={"ABC-Test": tmp_csv})
+        res = run_sync_pipeline(specific_files={"ABC-Test": tmp_csv}, min_records=100)
         assert res["status"] == "SUCCESS"
         assert res["total_records"] >= 154
 

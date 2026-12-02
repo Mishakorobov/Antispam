@@ -64,7 +64,9 @@ data class SettingsUiState(
     val showStatusNotification: Boolean = true,
     val p2pMessage: String? = null,
     val isP2pSuccess: Boolean = false,
-    val showManifestModal: Boolean = false
+    val showManifestModal: Boolean = false,
+    val pendingExportIntent: Intent? = null,
+    val shareErrorMessage: String? = null
 )
 
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
@@ -138,16 +140,20 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun toggleStatusNotification(enabled: Boolean) {
-        ProtectionStatusNotificationManager.setNotificationEnabled(getApplication(), enabled)
         _uiState.update { it.copy(showStatusNotification = enabled) }
+        viewModelScope.launch(Dispatchers.IO) {
+            ProtectionStatusNotificationManager.setNotificationEnabled(getApplication(), enabled)
+        }
     }
 
     /**
      * Phase 11.5: Toggles Family Lock ("Защита родителей").
      */
     fun toggleFamilyLock(enabled: Boolean) {
-        FamilyLockManager.setFamilyLockEnabled(getApplication(), enabled)
-        loadSettings()
+        viewModelScope.launch(Dispatchers.IO) {
+            FamilyLockManager.setFamilyLockEnabled(getApplication(), enabled)
+            loadSettings()
+        }
     }
 
     /**
@@ -155,8 +161,6 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
      * Applies the chosen paranoia profile across settings and privacy shields in a single transaction.
      */
     fun applyProtectionPreset(preset: ProtectionPreset) {
-        val app = getApplication<Application>()
-        ProtectionPresetManager.applyPreset(app, preset)
         val config = preset.getConfiguration()
         _uiState.update {
             it.copy(
@@ -176,8 +180,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 messengerGuardEnabled = config.messengerGuardEnabled
             )
         }
-        ProtectionStatusNotificationManager.updateNotification(app)
-        loadSettings()
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            ProtectionPresetManager.applyPreset(app, preset)
+            ProtectionStatusNotificationManager.updateNotification(app)
+            loadSettings()
+        }
     }
 
     /**
@@ -192,13 +200,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
      * Phase 10.3: User can dismiss the OEM banner once configured or acknowledged.
      */
     fun dismissOemBanner() {
-        prefs.edit().putBoolean("oem_banner_dismissed", true).apply()
         _uiState.update { it.copy(showOemBanner = false) }
+        viewModelScope.launch(Dispatchers.IO) {
+            prefs.edit().putBoolean("oem_banner_dismissed", true).apply()
+        }
     }
 
     fun setSetting(key: String, value: Boolean) {
-        prefs.edit().putBoolean(key, value).apply()
-        loadSettings()
+        viewModelScope.launch(Dispatchers.IO) {
+            prefs.edit().putBoolean(key, value).apply()
+            loadSettings()
+        }
     }
 
     fun openMessengerNotificationAccess() {
@@ -238,7 +250,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                             it.copy(
                                 isSyncing = false,
                                 isP2pSuccess = true,
-                                p2pMessage = "База уже актуальна (v${_uiState.value.currentDatabaseVersion}). Новых спам-пулов нет."
+                                p2pMessage = "База уже актуальна (v${it.currentDatabaseVersion}). Новых спам-пулов нет."
                             )
                         }
                     }
@@ -265,10 +277,29 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
-     * Phase 13.3: Prepares an Intent to export the local verified .aspb snapshot via Quick Share, Bluetooth, etc.
+     * Phase 13.3: Prepares an Intent to export the local verified .aspb snapshot asynchronously on Dispatchers.IO.
      */
-    fun prepareOfflineShareIntent(): Intent? {
-        return OfflineShareHelper.prepareExportIntent(getApplication())
+    fun requestOfflineShareExport() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val exportIntent = OfflineShareHelper.prepareExportIntent(getApplication())
+            if (exportIntent != null) {
+                _uiState.update { it.copy(pendingExportIntent = exportIntent) }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        shareErrorMessage = "Файл базы еще не сформирован. Нажмите «Обновить базу сейчас» для первоначальной загрузки."
+                    )
+                }
+            }
+        }
+    }
+
+    fun consumePendingExportIntent() {
+        _uiState.update { it.copy(pendingExportIntent = null) }
+    }
+
+    fun clearShareError() {
+        _uiState.update { it.copy(shareErrorMessage = null) }
     }
 
     /**

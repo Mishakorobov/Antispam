@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta
+from datetime import timedelta
 import logging
 from sqlalchemy.orm import Session
 from backend.clustering import get_next_version
@@ -56,18 +56,22 @@ def run_ttl_cleanup(session: Session) -> dict:
         "old_reports_purged": purged_reports,
     }
 
+def _run_ttl_once() -> dict:
+    session = SessionLocal()
+    try:
+        return run_ttl_cleanup(session)
+    finally:
+        session.close()
+
+
 async def start_ttl_worker_loop(interval_seconds: int = 60):
     """Asynchronous background loop running inside FastAPI lifespan."""
     logger.info(f"Background TTL Worker started (interval: {interval_seconds}s)")
     while True:
         try:
-            session = SessionLocal()
-            try:
-                result = run_ttl_cleanup(session)
-                if result["expired_blocks_removed"] > 0:
-                    logger.info(f"TTL Worker completed: {result}")
-            finally:
-                session.close()
+            result = await asyncio.to_thread(_run_ttl_once)
+            if result["expired_blocks_removed"] > 0:
+                logger.info(f"TTL Worker completed: {result}")
         except Exception as e:
             logger.error(f"Error in TTL worker loop: {e}", exc_info=True)
 

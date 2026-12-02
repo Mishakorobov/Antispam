@@ -9,6 +9,7 @@ from backend.api.routes_reports import router as reports_router
 from backend.api.routes_stats import router as stats_router
 from backend.api.routes_whitelist import router as whitelist_router
 from backend.buffer import write_buffer
+from backend.config import settings
 from backend.database import SessionLocal, init_db
 from backend.ttl_worker import start_ttl_worker_loop
 from backend.whitelist import seed_default_whitelist
@@ -46,11 +47,13 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # CORS configuration for web and Android emulators
+    # CORS configuration (never combine wildcard origin '*' with allow_credentials=True)
+    allow_origins = settings.cors_origins
+    allow_credentials = "*" not in allow_origins
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=allow_origins,
+        allow_credentials=allow_credentials,
         allow_methods=["*"],
         allow_headers=["*"],
     )

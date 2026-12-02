@@ -1,12 +1,9 @@
 package ru.antispam.app.privacy.remediation
 
-import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 /**
@@ -19,6 +16,15 @@ import java.util.concurrent.TimeUnit
 object PrivilegedRemediationExecutor {
 
     private const val TAG = "PrivilegedRemediation"
+    private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
+    private val SERVICE_NAME_REGEX = Regex("^\\.?[a-zA-Z][a-zA-Z0-9_$.]*$")
+
+    /**
+     * Validates an Android package name strictly to prevent shell metacharacter injection.
+     */
+    fun isValidPackageName(packageName: String): Boolean {
+        return PACKAGE_NAME_REGEX.matches(packageName.trim())
+    }
 
     /**
      * Checks if a functional `su` binary is accessible on the device.
@@ -36,33 +42,59 @@ object PrivilegedRemediationExecutor {
         )
         for (path in paths) {
             try {
-                if (File(path).exists()) return true
+                val f = File(path)
+                if (f.exists() && f.canExecute()) return true
             } catch (_: Throwable) {}
         }
         return false
     }
 
     /**
-     * Executes a privileged root shell command with a timeout.
-     * Default timeout is 15 seconds to allow user interaction with Magisk/KernelSU root permission prompts.
+     * Executes a privileged root shell command with a timeout while asynchronously draining
+     * combined stdout/stderr so child pipe buffers cannot deadlock waitFor().
      */
     suspend fun executeRootCommand(command: String, timeoutSeconds: Long = 15): Boolean = withContext(Dispatchers.IO) {
+        var process: Process? = null
         try {
-            val process = ProcessBuilder("su", "-c", command)
+            process = ProcessBuilder("su", "-c", command)
                 .redirectErrorStream(true)
                 .start()
+
+            val outputBuilder = StringBuilder()
+            val readerThread = Thread({
+                try {
+                    process.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { line ->
+                            if (outputBuilder.length < 4096) {
+                                outputBuilder.append(line).append('\n')
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }, "su-output-drain").apply {
+                isDaemon = true
+                start()
+            }
 
             val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
             if (!finished) {
                 process.destroyForcibly()
+                readerThread.join(500)
                 Log.w(TAG, "Root command timed out: $command")
                 return@withContext false
             }
 
+            readerThread.join(1000)
             val exitCode = process.exitValue()
-            Log.d(TAG, "Root command '$command' exited with code $exitCode")
+            if (exitCode != 0) {
+                Log.w(TAG, "Root command '$command' failed (exit=$exitCode): ${outputBuilder.toString().trim()}")
+            } else {
+                Log.d(TAG, "Root command '$command' exited with code 0")
+            }
             return@withContext exitCode == 0
         } catch (e: Throwable) {
+            process?.destroyForcibly()
             Log.w(TAG, "Failed to execute root command: ${e.message}")
             return@withContext false
         }
@@ -71,21 +103,33 @@ object PrivilegedRemediationExecutor {
     /**
      * Silently revokes NotificationListenerService access for a package.
      */
-    suspend fun revokeNotificationListener(packageName: String): Boolean {
-        if (packageName.isBlank()) return false
-        val cmd = "cmd notification set_access_granted_package $packageName false"
-        return executeRootCommand(cmd)
+    suspend fun revokeNotificationListener(packageName: String, serviceName: String? = null): Boolean {
+        val pkg = packageName.trim()
+        if (!isValidPackageName(pkg)) {
+            Log.w(TAG, "Rejected invalid packageName for revokeNotificationListener")
+            return false
+        }
+        val cleanService = serviceName?.trim()?.takeIf { it.isNotEmpty() && SERVICE_NAME_REGEX.matches(it) }
+        if (cleanService != null) {
+            val component = "$pkg/$cleanService"
+            if (executeRootCommand("cmd notification disallow_listener $component")) {
+                return true
+            }
+        }
+        return executeRootCommand("cmd appops set $pkg ACCESS_NOTIFICATIONS ignore")
     }
 
     /**
      * Silently revokes location permissions for a package.
      */
     suspend fun revokeLocationPermissions(packageName: String): Boolean {
-        if (packageName.isBlank()) return false
-        val cmd1 = "pm revoke $packageName android.permission.ACCESS_FINE_LOCATION"
-        val cmd2 = "pm revoke $packageName android.permission.ACCESS_COARSE_LOCATION"
-        val r1 = executeRootCommand(cmd1)
-        val r2 = executeRootCommand(cmd2)
+        val pkg = packageName.trim()
+        if (!isValidPackageName(pkg)) {
+            Log.w(TAG, "Rejected invalid packageName for revokeLocationPermissions")
+            return false
+        }
+        val r1 = executeRootCommand("pm revoke $pkg android.permission.ACCESS_FINE_LOCATION")
+        val r2 = executeRootCommand("pm revoke $pkg android.permission.ACCESS_COARSE_LOCATION")
         return r1 || r2
     }
 
@@ -93,8 +137,12 @@ object PrivilegedRemediationExecutor {
      * Silently revokes package visibility for a surveillance superapp.
      */
     suspend fun revokeQueryAllPackages(packageName: String): Boolean {
-        if (packageName.isBlank()) return false
-        val cmd = "cmd appops set $packageName android:query_all_packages deny"
+        val pkg = packageName.trim()
+        if (!isValidPackageName(pkg)) {
+            Log.w(TAG, "Rejected invalid packageName for revokeQueryAllPackages")
+            return false
+        }
+        val cmd = "cmd appops set $pkg android:query_all_packages deny"
         return executeRootCommand(cmd)
     }
 }

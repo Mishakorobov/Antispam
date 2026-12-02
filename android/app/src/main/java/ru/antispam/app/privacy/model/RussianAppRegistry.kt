@@ -299,12 +299,6 @@ object RussianAppRegistry {
             "Постоянные капчи Cloudflare при нероссийском IP"
         ),
         TargetServiceEntry(
-            "com.avito.android",
-            "Авито",
-            RussianAppCategory.MARKETPLACE_AND_MEDIA,
-            "Блокирует профиль при входе с иностранного IP"
-        ),
-        TargetServiceEntry(
             "ru.yandex.taxi",
             "Яндекс Go",
             RussianAppCategory.MARKETPLACE_AND_MEDIA,

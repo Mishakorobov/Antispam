@@ -10,6 +10,10 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import ru.antispam.app.data.local.AppDatabase
 import ru.antispam.app.data.local.entity.BlockedCallRecordEntity
 import ru.antispam.app.service.ProtectionStatusNotificationManager
@@ -76,9 +80,10 @@ object MessengerCallGuardManager {
     const val KEY_MESSENGER_GUARD_ENABLED = "messenger_call_guard_enabled"
     const val KEY_MESSENGER_GUARD_MODE = "messenger_call_guard_mode"
 
-    private const val PENDING_REJECT_TTL_MS = 3_500L
+    private const val PENDING_REJECT_TTL_MS = 5_000L
     private const val RECENT_EVENT_DEDUP_MS = 4_000L
 
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pendingScreenRejects = ConcurrentHashMap<String, PendingScreenReject>()
     private val recentProcessedNotifications = ConcurrentHashMap<String, Long>()
     private val blockedNotifSequence = AtomicInteger(0)
@@ -466,21 +471,24 @@ object MessengerCallGuardManager {
     }
 
     fun recordBlockedMessengerCall(context: Context, eval: MessengerCallEvaluation) {
-        try {
-            val db = AppDatabase.getInstance(context)
-            db.blockedCallRecordDao().insert(
-                BlockedCallRecordEntity(
-                    phoneNumber = eval.extractedPhone ?: 0L,
-                    formattedNumber = eval.callerLabel,
-                    operatorName = eval.messengerName,
-                    category = "MESSENGER_CALL",
-                    blockReason = "MESSENGER_BLOCKED",
-                    timestamp = System.currentTimeMillis()
+        val appContext = context.applicationContext ?: context
+        ioScope.launch {
+            try {
+                val db = AppDatabase.getInstance(appContext)
+                db.blockedCallRecordDao().insert(
+                    BlockedCallRecordEntity(
+                        phoneNumber = eval.extractedPhone ?: 0L,
+                        formattedNumber = eval.callerLabel,
+                        operatorName = eval.messengerName,
+                        category = "MESSENGER_CALL",
+                        blockReason = "MESSENGER_BLOCKED",
+                        timestamp = System.currentTimeMillis()
+                    )
                 )
-            )
-            ProtectionStatusNotificationManager.updateNotification(context.applicationContext ?: context)
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to save blocked messenger call audit: ${e.message}")
+                ProtectionStatusNotificationManager.updateNotification(appContext)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to save blocked messenger call audit: ${e.message}")
+            }
         }
     }
 

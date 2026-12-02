@@ -1,3 +1,4 @@
+import ipaddress
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 from backend.api.schemas import (
@@ -14,20 +15,46 @@ from backend.clustering import (
     handle_false_positive_report,
     normalize_incoming_phone,
 )
+from backend.config import settings
 from backend.database import get_db_session
 
 router = APIRouter(prefix="/api/v1", tags=["Reports"])
 
+
+def _is_trusted_proxy(peer_host: str | None) -> bool:
+    if not peer_host:
+        return False
+    clean_peer = peer_host.strip()
+    trusted = settings.trusted_proxies
+    if clean_peer in trusted:
+        return True
+    try:
+        peer_ip = ipaddress.ip_address(clean_peer)
+    except ValueError:
+        return False
+    for entry in trusted:
+        try:
+            if "/" in entry:
+                if peer_ip in ipaddress.ip_network(entry, strict=False):
+                    return True
+            else:
+                if peer_ip == ipaddress.ip_address(entry):
+                    return True
+        except ValueError:
+            continue
+    return False
+
+
 def get_client_ip(request: Request) -> str | None:
     """
-    Extract the real client IP address when running behind reverse proxies
-    (Cloudflare, Nginx, Caddy, AWS ALB).
-    Priority:
-    1. CF-Connecting-IP (Cloudflare authenticated origin IP)
-    2. X-Forwarded-For (first IP in client, proxy1, proxy2 chain)
-    3. X-Real-IP (standard Nginx proxy header)
-    4. request.client.host (fallback direct socket address)
+    Extract client IP safely.
+    Only trusts CF-Connecting-IP / X-Forwarded-For / X-Real-IP when the immediate peer
+    (request.client.host) matches configured trusted_proxies.
     """
+    peer_host = request.client.host if request.client else None
+    if not _is_trusted_proxy(peer_host):
+        return peer_host
+
     cf_ip = request.headers.get("cf-connecting-ip")
     if cf_ip and cf_ip.strip():
         return cf_ip.strip()
@@ -47,7 +74,7 @@ def get_client_ip(request: Request) -> str | None:
             clean_real = clean_real.split(":")[0].strip()
         return clean_real
 
-    return request.client.host if request.client else None
+    return peer_host
 
 @router.post("/report", response_model=ReportResponse)
 def submit_report(

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -42,8 +43,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -76,13 +80,17 @@ fun CallLogScreen(
                             text = "AntiSpam Shield",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onBackground
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = "Блокировка спама и защита от прослушки",
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Normal,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 },
@@ -330,10 +338,12 @@ private fun CallItemRow(
                 )
             }
 
+            Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = item.dateFormatted,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
+                maxLines = 1
             )
         }
 
@@ -381,59 +391,91 @@ private fun DeliveryModeCard(
     remainingMinutes: Int,
     onToggle: () -> Unit
 ) {
+    val isLargeFont = LocalDensity.current.fontScale >= 1.25f
+
     AppleGroupedCard {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(vertical = 4.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(if (isActive) AppleOrange.copy(alpha = 0.15f) else AppleBlue.copy(alpha = 0.12f)),
-                contentAlignment = Alignment.Center
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = if (isActive) "🛵" else "📦",
-                    fontSize = 20.sp
-                )
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(if (isActive) AppleOrange.copy(alpha = 0.15f) else AppleBlue.copy(alpha = 0.12f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (isActive) "🛵" else "📦",
+                        fontSize = 20.sp
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(14.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Режим «Жду доставку»",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (isActive) "Активен: тихий звонок вместо сброса (${remainingMinutes} мин)"
+                               else "Разрешить курьерам и такси дозвониться (на 2 часа)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isActive) AppleOrange else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+                    )
+                }
+
+                if (!isLargeFont) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = onToggle,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isActive) AppleOrange else AppleBlue
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 40.dp)
+                    ) {
+                        Text(
+                            text = if (isActive) "Отключить" else "Включить",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
 
-            Spacer(modifier = Modifier.width(14.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Режим «Жду доставку»",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = if (isActive) "Активен: тихий звонок вместо сброса (${remainingMinutes} мин)"
-                           else "Разрешить курьерам и такси дозвониться (на 2 часа)",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isActive) AppleOrange else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
-                )
-            }
-
-            Spacer(modifier = Modifier.width(8.dp))
-
-            Button(
-                onClick = onToggle,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isActive) AppleOrange else AppleBlue
-                ),
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-            ) {
-                Text(
-                    text = if (isActive) "Отключить" else "Включить",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White
-                )
+            if (isLargeFont) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = onToggle,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isActive) AppleOrange else AppleBlue
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 42.dp)
+                ) {
+                    Text(
+                        text = if (isActive) "Отключить" else "Включить",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
         }
     }
@@ -443,8 +485,8 @@ private fun DeliveryModeCard(
 private fun AuditRecordRow(
     record: ru.antispam.app.data.local.entity.BlockedCallRecordEntity
 ) {
-    val timeFormat = java.text.SimpleDateFormat("HH:mm, d MMM", java.util.Locale.getDefault())
-    val dateStr = timeFormat.format(java.util.Date(record.timestamp))
+    val timeFormat = remember { java.text.SimpleDateFormat("HH:mm, d MMM", java.util.Locale.getDefault()) }
+    val dateStr = remember(record.timestamp) { timeFormat.format(java.util.Date(record.timestamp)) }
 
     Row(
         modifier = Modifier
@@ -505,10 +547,13 @@ private fun AuditRecordRow(
             )
         }
 
+        Spacer(modifier = Modifier.width(8.dp))
+
         Text(
             text = dateStr,
             style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
+            maxLines = 1
         )
     }
 }

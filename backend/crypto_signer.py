@@ -5,7 +5,6 @@ downgrade attacks, and unauthorized database injection.
 """
 
 import json
-import os
 import struct
 from pathlib import Path
 from typing import Any, Optional, Tuple
@@ -163,11 +162,7 @@ def verify_aspb_payload(
 
     try:
         pub_key = load_public_key(public_key_bytes_or_hex)
-        try:
-            pub_key.verify(signature, signed_data)
-        except Exception:
-            # Fallback for transition / legacy body-only snapshots
-            pub_key.verify(signature, body)
+        pub_key.verify(signature, signed_data)
         return True, f"Valid Ed25519 signature for ASPB v2 (current_ver={current_ver}, body_len={len(body)}, dynamic_config_len={dynamic_config_len})"
     except Exception as e:
         return False, f"Signature verification failed: {e}"

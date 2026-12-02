@@ -36,6 +36,10 @@ class MicGuardService : Service() {
         private const val ALERT_NOTIFICATION_ID = 2002
         private const val CHANNEL_MONITOR_ID = "channel_mic_guard_monitor"
         private const val CHANNEL_ALERT_ID = "channel_mic_guard_alert"
+        private const val ALERT_COOLDOWN_MS = 15_000L
+
+        @Volatile
+        private var shouldMonitor = false
 
         private val _isMonitoring = MutableStateFlow(false)
         val isMonitoring: StateFlow<Boolean> = _isMonitoring.asStateFlow()
@@ -44,7 +48,8 @@ class MicGuardService : Service() {
         val lastAlert: StateFlow<String?> = _lastAlert.asStateFlow()
 
         fun startGuard(context: Context) {
-            if (_isMonitoring.value) return
+            if (_isMonitoring.value && shouldMonitor) return
+            shouldMonitor = true
             val intent = Intent(context, MicGuardService::class.java).apply {
                 action = ACTION_START_GUARD
             }
@@ -60,7 +65,7 @@ class MicGuardService : Service() {
         }
 
         fun stopGuard(context: Context) {
-            if (!_isMonitoring.value) return
+            shouldMonitor = false
             try {
                 context.stopService(Intent(context, MicGuardService::class.java))
             } catch (e: Exception) {
@@ -75,6 +80,7 @@ class MicGuardService : Service() {
     private lateinit var audioManager: AudioManager
     private var recordingCallback: AudioManager.AudioRecordingCallback? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var lastAlertTimestampMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -117,6 +123,10 @@ class MicGuardService : Service() {
             return
         }
 
+        if (!shouldMonitor) {
+            stopMonitoring()
+            return
+        }
         if (_isMonitoring.value) return
         _isMonitoring.value = true
         Log.i(TAG, "Call Privacy Shield: MicGuard monitoring started")
@@ -148,16 +158,17 @@ class MicGuardService : Service() {
         var clientSourceDesc = ""
 
         for (config in configs) {
-            // Ignore our own application's AudioRecord session (e.g. MicJammerManager)
+            // Ignore our own application's AudioRecord session using public clientAudioSessionId (API 24+)
+            val jammerSessionId = MicJammerManager.activeAudioSessionId
+            if (MicJammerManager.isJamming.value && jammerSessionId >= 0 && config.clientAudioSessionId == jammerSessionId) {
+                continue
+            }
             val clientUid = try {
                 config.javaClass.getMethod("getClientUid").invoke(config) as? Int
             } catch (_: Throwable) {
                 null
             }
             if (clientUid == android.os.Process.myUid()) {
-                continue
-            }
-            if (MicJammerManager.isJamming.value && (clientUid == null || clientUid == android.os.Process.myUid())) {
                 continue
             }
 
@@ -194,7 +205,11 @@ class MicGuardService : Service() {
                 MicJammerManager.startJamming(this)
             }
 
-            triggerEavesdroppingAlert(message)
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastAlertTimestampMs >= ALERT_COOLDOWN_MS) {
+                lastAlertTimestampMs = nowMs
+                triggerEavesdroppingAlert(message)
+            }
         }
     }
 

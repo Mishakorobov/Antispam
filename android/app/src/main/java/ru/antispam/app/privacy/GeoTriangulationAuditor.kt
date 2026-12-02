@@ -163,8 +163,8 @@ object GeoTriangulationAuditor {
             )
         }
 
-        // 3. Legitimate map and navigation apps
-        if (KNOWN_LEGITIMATE_NAVIGATORS.contains(lowerPkg) || lowerPkg.contains("navigation") || lowerPkg.contains("navigator")) {
+        // 3. Legitimate map and navigation apps (explicit allowlist only)
+        if (KNOWN_LEGITIMATE_NAVIGATORS.contains(lowerPkg)) {
             return TriangulationRiskApp(
                 packageName = packageName,
                 appName = appName,
@@ -266,7 +266,8 @@ object GeoTriangulationAuditor {
                 val reqFlags = pkg.requestedPermissionsFlags
                 val grantedPerms = mutableSetOf<String>()
                 if (reqPerms != null && reqFlags != null) {
-                    for (i in reqPerms.indices) {
+                    val limit = minOf(reqPerms.size, reqFlags.size)
+                    for (i in 0 until limit) {
                         if ((reqFlags[i] and android.content.pm.PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0) {
                             grantedPerms.add(reqPerms[i])
                         }
@@ -278,6 +279,9 @@ object GeoTriangulationAuditor {
 
                 // Skip apps that don't hold active granted location permissions
                 if (!hasAnyLocation) continue
+                if (TrustedAppManager.isAppTrusted(context, pkgName) || AppDormancyHelper.isAppInDeepSleep(context, pkgName)) {
+                    continue
+                }
 
                 val appInfo = pkg.applicationInfo
                 val isSystem = if (appInfo != null) {
@@ -293,32 +297,8 @@ object GeoTriangulationAuditor {
                 } else pkgName
 
                 val appRisk = classifyRisk(pkgName, appName, grantedPerms, isSystem)
-                val isDeepSleeping = AppDormancyHelper.isAppInDeepSleep(context, pkgName)
-                val isTrusted = TrustedAppManager.isAppTrusted(context, pkgName)
-
-                val finalRisk = when {
-                    isTrusted -> {
-                        appRisk.copy(
-                            riskLevel = TriangulationRiskLevel.SAFE,
-                            riskDescription = "Приложение добавлено в список доверенных. Исключено из угроз.",
-                            warningBadges = listOf("Доверенное"),
-                            isTrusted = true
-                        )
-                    }
-                    isDeepSleeping -> {
-                        appRisk.copy(
-                            riskLevel = TriangulationRiskLevel.SAFE,
-                            riskDescription = "Приложение находится в глубоком сне (заморожено системой). Фоновый сбор геопозиции и Wi-Fi BSSID заблокирован.",
-                            warningBadges = listOf("Глубокий сон"),
-                            isDeepSleeping = true
-                        )
-                    }
-                    else -> appRisk
-                }
-
-                // Exclude safe, trusted, and deep-sleeping apps to avoid noise
-                if (finalRisk.riskLevel != TriangulationRiskLevel.SAFE && !isDeepSleeping && !isTrusted) {
-                    results.add(finalRisk)
+                if (appRisk.riskLevel != TriangulationRiskLevel.SAFE) {
+                    results.add(appRisk)
                 }
             }
         } catch (e: Exception) {

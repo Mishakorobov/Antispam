@@ -111,13 +111,21 @@ object AspbCryptoVerifier {
             )
         }
 
-        // Handle ASPB v1 (Unsigned legacy format)
+        // Handle ASPB v1 (Unsigned legacy format — allowed ONLY in debug builds when explicitly permitted)
         if (protoVer == 1) {
-            Log.w(TAG, "Unsigned ASPB v1 snapshot detected. Permitted with anti-rollback validation.")
+            if (!allowUnsignedInDebug) {
+                Log.e(TAG, "SECURITY_DOWNGRADE_REJECTED: Unsigned ASPB v1 snapshot rejected in release mode.")
+            } else {
+                Log.w(TAG, "Unsigned ASPB v1 snapshot detected. Permitted in debug build with anti-rollback validation.")
+            }
             return AspbVerificationResult.UnsignedFormat(
                 protoVersion = 1,
-                isAllowed = true,
-                message = "ASPB v1 format accepted with anti-rollback verification."
+                isAllowed = allowUnsignedInDebug,
+                message = if (allowUnsignedInDebug) {
+                    "ASPB v1 format accepted in debug mode with anti-rollback verification."
+                } else {
+                    "Unsigned ASPB v1 snapshots are rejected in release builds."
+                }
             )
         }
 
@@ -150,11 +158,11 @@ object AspbCryptoVerifier {
                 )
             }
 
-            // Body starts at offset 80 (dynamic config JSON + pool deltas)
+            // Body starts at offset 80 (dynamic config JSON + pool deltas); header + body must match Ed25519 signature
             val bodyOffset = ASPB_V2_HEADER_SIZE
             val bodyLength = bytes.size - bodyOffset
 
-            var isValid = verifyEd25519Signature(
+            val isValid = verifyEd25519Signature(
                 data = bytes,
                 dataOffset = bodyOffset,
                 dataLength = bodyLength,
@@ -163,18 +171,6 @@ object AspbCryptoVerifier {
                 headerOffset = 0,
                 headerLength = ASPB_HEADER_SIZE
             )
-            // Fallback for transition/legacy body-only signatures if header-authenticated check fails
-            if (!isValid) {
-                isValid = verifyEd25519Signature(
-                    data = bytes,
-                    dataOffset = bodyOffset,
-                    dataLength = bodyLength,
-                    signature = signatureBytes,
-                    publicKeyBytes = pubKeyBytes,
-                    headerOffset = 0,
-                    headerLength = 0
-                )
-            }
 
             return if (isValid) {
                 Log.i(TAG, "ASPB snapshot v$currentVer cryptographically verified via Ed25519! Signature: ${signatureHex.take(16)}... (dynamicConfigLen=$dynamicConfigLen)")

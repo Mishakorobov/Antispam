@@ -49,8 +49,7 @@ object TrustedAppManager {
         "com.samsung.android.samsungpassautofill",
         "com.samsung.android.authfw",
         "com.kaspersky.passwordmanager",
-        "com.yandex.passwords",
-        "com.google.android.gms"
+        "com.yandex.passwords"
     )
 
     /**
@@ -121,22 +120,26 @@ object TrustedAppManager {
     /**
      * Returns the set of trusted NotificationListener package names (in lowercase).
      */
+    @Synchronized
     fun getTrustedNotificationListeners(context: Context): Set<String> {
         val prefs = getPrefs(context)
         return prefs.getStringSet(KEY_TRUSTED_NOTIFICATION_LISTENERS, emptySet())
-            ?.map { it.lowercase() }
+            ?.map { it.lowercase().trim() }
             ?.toSet() ?: emptySet()
     }
 
     /**
      * Adds or removes a package name from the trusted NotificationListener whitelist.
      */
+    @Synchronized
     fun setNotificationListenerTrusted(context: Context, packageName: String, isTrusted: Boolean) {
         val prefs = getPrefs(context)
         val current = prefs.getStringSet(KEY_TRUSTED_NOTIFICATION_LISTENERS, emptySet())
+            ?.map { it.lowercase().trim() }
             ?.toMutableSet() ?: mutableSetOf()
 
         val normalized = packageName.lowercase().trim()
+        if (normalized.isEmpty()) return
         if (isTrusted) {
             current.add(normalized)
         } else {
@@ -153,22 +156,26 @@ object TrustedAppManager {
     /**
      * Returns the set of trusted Accessibility Service package names (in lowercase).
      */
+    @Synchronized
     fun getTrustedAccessibilityServices(context: Context): Set<String> {
         val prefs = getPrefs(context)
         return prefs.getStringSet(KEY_TRUSTED_ACCESSIBILITY_SERVICES, emptySet())
-            ?.map { it.lowercase() }
+            ?.map { it.lowercase().trim() }
             ?.toSet() ?: emptySet()
     }
 
     /**
      * Adds or removes a package name from the trusted Accessibility Service whitelist.
      */
+    @Synchronized
     fun setAccessibilityServiceTrusted(context: Context, packageName: String, isTrusted: Boolean) {
         val prefs = getPrefs(context)
         val current = prefs.getStringSet(KEY_TRUSTED_ACCESSIBILITY_SERVICES, emptySet())
+            ?.map { it.lowercase().trim() }
             ?.toMutableSet() ?: mutableSetOf()
 
         val normalized = packageName.lowercase().trim()
+        if (normalized.isEmpty()) return
         if (isTrusted) {
             current.add(normalized)
         } else {
@@ -193,22 +200,26 @@ object TrustedAppManager {
     /**
      * Returns the set of user-whitelisted SuperApp package names.
      */
+    @Synchronized
     fun getTrustedSuperApps(context: Context): Set<String> {
         val prefs = getPrefs(context)
         return prefs.getStringSet(KEY_TRUSTED_SUPERAPPS, emptySet())
-            ?.map { it.lowercase() }
+            ?.map { it.lowercase().trim() }
             ?.toSet() ?: emptySet()
     }
 
     /**
      * Adds or removes an app from the trusted SuperApp whitelist.
      */
+    @Synchronized
     fun setSuperAppTrusted(context: Context, packageName: String, isTrusted: Boolean) {
         val prefs = getPrefs(context)
         val current = prefs.getStringSet(KEY_TRUSTED_SUPERAPPS, emptySet())
+            ?.map { it.lowercase().trim() }
             ?.toMutableSet() ?: mutableSetOf()
 
         val normalized = packageName.lowercase().trim()
+        if (normalized.isEmpty()) return
         if (isTrusted) {
             current.add(normalized)
         } else {
@@ -225,6 +236,7 @@ object TrustedAppManager {
     /**
      * Returns the set of user-whitelisted apps in the general installed apps audit.
      */
+    @Synchronized
     fun getTrustedAuditApps(context: Context): Set<String> {
         val prefs = getPrefs(context)
         return prefs.getStringSet(KEY_TRUSTED_AUDIT_APPS, emptySet())
@@ -234,24 +246,29 @@ object TrustedAppManager {
 
     /**
      * Marks an app as trusted by the user, synchronizing across all audit vectors
-     * (SuperApp, Notification Listener, Accessibility Service, and Installed Apps Audit).
+     * (SuperApp, Notification Listener, Accessibility Service, and Installed Apps Audit)
+     * in a single atomic SharedPreferences transaction.
      */
+    @Synchronized
     fun setAppTrusted(context: Context, packageName: String, isTrusted: Boolean) {
         val prefs = getPrefs(context)
-        val current = prefs.getStringSet(KEY_TRUSTED_AUDIT_APPS, emptySet())
-            ?.toMutableSet() ?: mutableSetOf()
         val normalized = packageName.lowercase().trim()
-        if (isTrusted) {
-            current.add(normalized)
-        } else {
-            current.remove(normalized)
-        }
-        prefs.edit().putStringSet(KEY_TRUSTED_AUDIT_APPS, current).apply()
+        if (normalized.isEmpty()) return
 
-        // Also synchronize with SuperApp, Notification Listener and Accessibility trust
-        setSuperAppTrusted(context, packageName, isTrusted)
-        setNotificationListenerTrusted(context, packageName, isTrusted)
-        setAccessibilityServiceTrusted(context, packageName, isTrusted)
+        fun updatedSet(key: String): Set<String> {
+            val current = prefs.getStringSet(key, emptySet())
+                ?.map { it.lowercase().trim() }
+                ?.toMutableSet() ?: mutableSetOf()
+            if (isTrusted) current.add(normalized) else current.remove(normalized)
+            return current
+        }
+
+        prefs.edit()
+            .putStringSet(KEY_TRUSTED_AUDIT_APPS, updatedSet(KEY_TRUSTED_AUDIT_APPS))
+            .putStringSet(KEY_TRUSTED_SUPERAPPS, updatedSet(KEY_TRUSTED_SUPERAPPS))
+            .putStringSet(KEY_TRUSTED_NOTIFICATION_LISTENERS, updatedSet(KEY_TRUSTED_NOTIFICATION_LISTENERS))
+            .putStringSet(KEY_TRUSTED_ACCESSIBILITY_SERVICES, updatedSet(KEY_TRUSTED_ACCESSIBILITY_SERVICES))
+            .apply()
     }
 
     /**

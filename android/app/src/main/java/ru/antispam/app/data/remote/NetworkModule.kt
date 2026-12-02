@@ -71,9 +71,32 @@ object NetworkModule {
      */
     const val DEFAULT_SERVERLESS_REPORT_URL = "https://antispam-report-bridge.speedcam.workers.dev/"
 
+    @Volatile
     var serverlessReportBaseUrl: String = DEFAULT_SERVERLESS_REPORT_URL
 
-    val serverlessReportApiService: AntiSpamApiService by lazy {
-        createApiService(serverlessReportBaseUrl)
-    }
+    @Volatile
+    private var cachedServerlessUrl: String? = null
+
+    @Volatile
+    private var cachedServerlessService: AntiSpamApiService? = null
+
+    val serverlessReportApiService: AntiSpamApiService
+        get() {
+            val targetUrl = serverlessReportBaseUrl
+            val existing = cachedServerlessService
+            if (existing != null && cachedServerlessUrl == targetUrl) {
+                return existing
+            }
+            return synchronized(this) {
+                val rechecked = cachedServerlessService
+                if (rechecked != null && cachedServerlessUrl == targetUrl) {
+                    rechecked
+                } else {
+                    createApiService(targetUrl).also {
+                        cachedServerlessUrl = targetUrl
+                        cachedServerlessService = it
+                    }
+                }
+            }
+        }
 }

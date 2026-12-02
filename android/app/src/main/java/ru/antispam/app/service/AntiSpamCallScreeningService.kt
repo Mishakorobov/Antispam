@@ -27,6 +27,7 @@ class AntiSpamCallScreeningService : CallScreeningService() {
 
     companion object {
         private const val TAG = "AntiSpamScreener"
+        private val auditScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
         internal fun isHiddenOrAnonymousCaller(
             rawNumber: String?,
@@ -340,9 +341,11 @@ class AntiSpamCallScreeningService : CallScreeningService() {
         category: String?,
         reason: String
     ) {
-        serviceScope.launch {
+        val appContext = applicationContext
+        val localDb = db
+        auditScope.launch {
             try {
-                db.blockedCallRecordDao().insert(
+                localDb.blockedCallRecordDao().insert(
                     BlockedCallRecordEntity(
                         phoneNumber = phoneNumber,
                         formattedNumber = formattedOverride ?: PhoneNormalizer.formatPretty(rawNumber),
@@ -353,7 +356,7 @@ class AntiSpamCallScreeningService : CallScreeningService() {
                     )
                 )
                 // Refresh persistent protection notification counter in shade
-                ProtectionStatusNotificationManager.updateNotification(applicationContext)
+                ProtectionStatusNotificationManager.updateNotification(appContext)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to record blocked call in audit log: ${e.message}")
             }

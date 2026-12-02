@@ -1,7 +1,7 @@
 import ipaddress
-from datetime import datetime, timedelta
+from datetime import timedelta
 import logging
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 from backend.config import settings
 from backend.models import (
@@ -10,6 +10,7 @@ from backend.models import (
     DeviceReputation,
     FalsePositiveReport,
     RegistryRange,
+    ServerWhitelist,
     SystemMetadata,
     UserReport,
     utc_now_naive,
@@ -41,7 +42,11 @@ def extract_subnet_prefix(ip_str: str | None) -> str:
         pass
     return "unknown"
 
-def get_or_create_device_reputation(device_hash: str, session: Session) -> DeviceReputation:
+def get_or_create_device_reputation(
+    device_hash: str,
+    session: Session,
+    auto_commit: bool = True,
+) -> DeviceReputation:
     """Retrieve or initialize trust score record for reporting device."""
     clean_hash = device_hash.lower().strip()
     is_trusted_seed = clean_hash in settings.trusted_seed_devices
@@ -58,43 +63,59 @@ def get_or_create_device_reputation(device_hash: str, session: Session) -> Devic
             last_seen_at=utc_now_naive(),
         )
         session.add(rep)
-        session.commit()
     else:
         if is_trusted_seed and rep.trust_score < settings.trusted_seed_trust_score:
             rep.trust_score = settings.trusted_seed_trust_score
         rep.reports_count += 1
         rep.last_seen_at = utc_now_naive()
+    session.flush()
+    if auto_commit:
         session.commit()
     return rep
 
-def reward_device_reputations(device_hashes: set[str], session: Session):
-    """Reward devices whose complaints led to a confirmed spam pool block."""
+
+def reward_device_reputations(
+    device_hashes: set[str],
+    session: Session,
+    auto_commit: bool = True,
+):
+    """Reward devices whose complaints led to a confirmed spam pool block without downgrading trusted seeds."""
     if not device_hashes:
         return
-    reps = session.query(DeviceReputation).filter(DeviceReputation.device_hash.in_(device_hashes)).all()
+    clean_hashes = {d.lower().strip() for d in device_hashes if d}
+    reps = session.query(DeviceReputation).filter(DeviceReputation.device_hash.in_(clean_hashes)).all()
     for r in reps:
         r.confirmed_count += 1
-        # Increase trust score towards 1.0
-        r.trust_score = min(1.0, round(r.trust_score + 0.1, 2))
-    session.commit()
+        # Increase standard trust towards 1.0, preserving higher trusted-seed scores (e.g. 3.0)
+        if r.trust_score < 1.0:
+            r.trust_score = max(r.trust_score, min(1.0, round(r.trust_score + 0.1, 2)))
+    session.flush()
+    if auto_commit:
+        session.commit()
+
 
 def get_next_version(session: Session) -> int:
-    """Increment and return the global monotonic delta version."""
-    meta = session.query(SystemMetadata).filter(SystemMetadata.key == "delta_version").first()
-    if not meta:
-        meta = SystemMetadata(key="delta_version", value_int=1, updated_at=utc_now_naive())
-        session.add(meta)
-        session.commit()
-        return 1
-    meta.value_int = (meta.value_int or 0) + 1
-    meta.updated_at = utc_now_naive()
-    session.commit()
-    return meta.value_int
+    """Atomically increment and return the global monotonic delta version inside the active transaction."""
+    now = utc_now_naive()
+    session.execute(
+        text("INSERT OR IGNORE INTO system_metadata (key, value_int, updated_at) VALUES ('delta_version', 0, :now)"),
+        {"now": now},
+    )
+    new_ver = session.execute(
+        text(
+            "UPDATE system_metadata SET value_int = COALESCE(value_int, 0) + 1, updated_at = :now "
+            "WHERE key = 'delta_version' RETURNING value_int"
+        ),
+        {"now": now},
+    ).scalar_one()
+    return int(new_ver)
+
 
 def get_current_version(session: Session) -> int:
     """Get the current delta version without incrementing."""
     meta = session.query(SystemMetadata).filter(SystemMetadata.key == "delta_version").first()
     return meta.value_int if meta and meta.value_int else 0
+
 
 def create_active_block(
     range_start: int,
@@ -103,12 +124,31 @@ def create_active_block(
     operator_name: str | None,
     category: str,
     session: Session,
-) -> tuple[ActiveBlock, bool]:
+    auto_commit: bool = True,
+) -> tuple[ActiveBlock | None, bool]:
     """
     Create or update an active block and write to block_deltas.
+    Never blocks any range overlapping an enabled ServerWhitelist group.
     Applies TTL: 30 days for new blocks, 60 days for repeat offenders.
     """
     now = utc_now_naive()
+
+    # Whitelist guard: protect bank, gov, and emergency numbers regardless of caller (crowdsourcing or seeders)
+    wl_overlap = (
+        session.query(ServerWhitelist)
+        .filter(
+            ServerWhitelist.is_enabled == True,
+            ServerWhitelist.range_start <= range_end,
+            ServerWhitelist.range_end >= range_start,
+        )
+        .first()
+    )
+    if wl_overlap:
+        logger.info(
+            f"Skipped creating block [{range_start}..{range_end}]: overlaps protected whitelist "
+            f"group '{wl_overlap.group_key}'"
+        )
+        return None, False
 
     # Edge Case 1: Check if an enclosing active block already covers this range
     enclosing = (
@@ -133,7 +173,9 @@ def create_active_block(
 
     if existing and existing.status == "ACTIVE":
         existing.expires_at = max(existing.expires_at, now + timedelta(days=30))
-        session.commit()
+        session.flush()
+        if auto_commit:
+            session.commit()
         return existing, False
 
     # Edge Case 1: Absorb any strictly contained active sub-blocks to guarantee disjoint intervals
@@ -204,11 +246,14 @@ def create_active_block(
         created_at=now,
     )
     session.add(delta)
-    session.commit()
+    session.flush()
+    if auto_commit:
+        session.commit()
     logger.info(f"BLOCKED: [{range_start}..{range_end}] type={block_type} version={version} TTL={ttl_days}d")
     return block, True
 
-def absorb_single_numbers_in_hundred(bucket_100: int, session: Session):
+
+def absorb_single_numbers_in_hundred(bucket_100: int, session: Session, auto_commit: bool = True):
     """Absorb any existing SINGLE_NUMBER blocks into a full MICRO_100 escalation."""
     start_100 = bucket_100 * 100
     end_100 = start_100 + 99
@@ -236,9 +281,18 @@ def absorb_single_numbers_in_hundred(bucket_100: int, session: Session):
             created_at=utc_now_naive(),
         ))
     if singles:
-        session.commit()
+        session.flush()
+        if auto_commit:
+            session.commit()
 
-def escalate_thousand_if_needed(bucket_1000: int, operator_name: str | None, category: str, session: Session) -> bool:
+
+def escalate_thousand_if_needed(
+    bucket_1000: int,
+    operator_name: str | None,
+    category: str,
+    session: Session,
+    auto_commit: bool = True,
+) -> bool:
     """Escalate: If >= 3 micro-hundreds are blocked within one thousand [X000..X999]."""
     start_1000 = bucket_1000 * 1000
     end_1000 = start_1000 + 999
@@ -269,7 +323,7 @@ def escalate_thousand_if_needed(bucket_1000: int, operator_name: str | None, cat
                 category=mb.category,
                 created_at=utc_now_naive(),
             ))
-        session.commit()
+        session.flush()
 
         create_active_block(
             range_start=start_1000,
@@ -278,9 +332,11 @@ def escalate_thousand_if_needed(bucket_1000: int, operator_name: str | None, cat
             operator_name=operator_name,
             category=category,
             session=session,
+            auto_commit=auto_commit,
         )
         return True
     return False
+
 
 def evaluate_report(
     phone_number: int,
@@ -289,6 +345,7 @@ def evaluate_report(
     call_duration: int | None,
     session: Session,
     client_ip: str | None = None,
+    auto_commit: bool = True,
 ) -> dict:
     """
     Main evaluation pipeline when a report arrives:
@@ -300,6 +357,7 @@ def evaluate_report(
     """
     now = utc_now_naive()
     today_str = now.strftime("%Y-%m-%d")
+    clean_device_hash = device_hash.lower().strip()
 
     country, _ = get_country_and_code(phone_number)
     geo_label = "Казахстан" if country == "KZ" else ("Россия" if country == "RU" else "Неизвестно")
@@ -321,7 +379,7 @@ def evaluate_report(
     # Step 2: Rate limit check (Max 50 reports/day per device)
     daily_reports_count = (
         session.query(func.count(UserReport.id))
-        .filter(UserReport.device_hash == device_hash, UserReport.report_day == today_str)
+        .filter(UserReport.device_hash == clean_device_hash, UserReport.report_day == today_str)
         .scalar() or 0
     )
     if daily_reports_count >= DAILY_DEVICE_REPORT_LIMIT:
@@ -357,7 +415,7 @@ def evaluate_report(
     existing_vote = (
         session.query(UserReport)
         .filter(
-            UserReport.device_hash == device_hash,
+            UserReport.device_hash == clean_device_hash,
             UserReport.bucket_100 == bucket_100,
             UserReport.report_day == today_str,
         )
@@ -371,16 +429,15 @@ def evaluate_report(
         })
 
     # Update or register device reputation
-    clean_device_hash = device_hash.lower().strip()
     is_trusted_seed = clean_device_hash in settings.trusted_seed_devices
-    get_or_create_device_reputation(clean_device_hash, session)
+    get_or_create_device_reputation(clean_device_hash, session, auto_commit=False)
 
     # Insert valid report
     report = UserReport(
         phone_number=phone_number,
         bucket_100=bucket_100,
         bucket_1000=bucket_1000,
-        device_hash=device_hash,
+        device_hash=clean_device_hash,
         client_ip=client_ip,
         subnet_prefix=subnet_prefix,
         category=category,
@@ -389,7 +446,7 @@ def evaluate_report(
         report_day=today_str,
     )
     session.add(report)
-    session.commit()
+    session.flush()
 
     # Step 5: Clustering evaluation
     time_window_start = now - timedelta(days=EVALUATION_WINDOW_DAYS)
@@ -432,7 +489,6 @@ def evaluate_report(
         sip_weight = sum(rep_map.get(d, settings.default_device_trust_score) for d in sip_devices)
 
         if sip_weight >= settings.min_weight_threshold:
-            reward_device_reputations(sip_devices, session)
             block, created = create_active_block(
                 range_start=reg_row.range_start,
                 range_end=reg_row.range_end,
@@ -440,12 +496,17 @@ def evaluate_report(
                 operator_name=operator_name,
                 category=category,
                 session=session,
+                auto_commit=False,
             )
+            if created:
+                reward_device_reputations(sip_devices, session, auto_commit=False)
+            if auto_commit:
+                session.commit()
             return with_geo({
                 "status": "ACCEPTED",
                 "message": f"Official B2B/SIP pool [{reg_row.range_start}..{reg_row.range_end}] blocked",
-                "blocked": True,
-                "block_type": "SIP_OFFICIAL",
+                "blocked": block is not None,
+                "block_type": "SIP_OFFICIAL" if block else None,
                 "range_start": reg_row.range_start,
                 "range_end": reg_row.range_end,
             })
@@ -473,7 +534,6 @@ def evaluate_report(
 
     # Phase 4: Velocity Detector (Predictive Dialer surge in <= 15 mins)
     velocity_start = now - timedelta(minutes=settings.velocity_window_minutes)
-    velocity_reports = [r for r in recent_reports if r[0] in unique_devices]
     # Query reports with timestamp in velocity window
     v_rows = (
         session.query(UserReport.device_hash, UserReport.subnet_prefix)
@@ -493,8 +553,6 @@ def evaluate_report(
     has_sufficient_weight = total_trust_weight >= required_weight
 
     if has_sufficient_weight:
-        reward_device_reputations(unique_devices, session)
-
         if is_def:
             # DEF MNP Protection:
             # If high-velocity dialer surge is detected, escalate at 3 numbers instead of 6
@@ -502,7 +560,7 @@ def evaluate_report(
             if len(distinct_numbers) >= def_hundred_threshold:
                 start_100 = bucket_100 * 100
                 end_100 = start_100 + 99
-                absorb_single_numbers_in_hundred(bucket_100, session)
+                absorb_single_numbers_in_hundred(bucket_100, session, auto_commit=False)
                 block, created = create_active_block(
                     range_start=start_100,
                     range_end=end_100,
@@ -510,13 +568,20 @@ def evaluate_report(
                     operator_name=operator_name,
                     category=category,
                     session=session,
+                    auto_commit=False,
                 )
-                escalated = escalate_thousand_if_needed(bucket_1000, operator_name, category, session)
+                if created:
+                    reward_device_reputations(unique_devices, session, auto_commit=False)
+                escalated = escalate_thousand_if_needed(
+                    bucket_1000, operator_name, category, session, auto_commit=False
+                )
+                if auto_commit:
+                    session.commit()
                 return with_geo({
                     "status": "ACCEPTED",
                     "message": "DEF pool escalated to MICRO_100 (6+ numbers)" if not escalated else "Escalated to 1000 pool",
-                    "blocked": True,
-                    "block_type": "SUBPOOL_1000" if escalated else "MICRO_100",
+                    "blocked": block is not None,
+                    "block_type": ("SUBPOOL_1000" if escalated else "MICRO_100") if block else None,
                     "range_start": bucket_1000 * 1000 if escalated else start_100,
                     "range_end": bucket_1000 * 1000 + 999 if escalated else end_100,
                 })
@@ -529,12 +594,17 @@ def evaluate_report(
                     operator_name=operator_name,
                     category=category,
                     session=session,
+                    auto_commit=False,
                 )
+                if created:
+                    reward_device_reputations(unique_devices, session, auto_commit=False)
+                if auto_commit:
+                    session.commit()
                 return with_geo({
                     "status": "ACCEPTED",
                     "message": f"Targeted single number +{phone_number} blocked (DEF MNP protection)",
-                    "blocked": True,
-                    "block_type": "SINGLE_NUMBER",
+                    "blocked": block is not None,
+                    "block_type": "SINGLE_NUMBER" if block else None,
                     "range_start": phone_number,
                     "range_end": phone_number,
                 })
@@ -551,17 +621,26 @@ def evaluate_report(
                     operator_name=operator_name,
                     category=category,
                     session=session,
+                    auto_commit=False,
                 )
-                escalated = escalate_thousand_if_needed(bucket_1000, operator_name, category, session)
+                if created:
+                    reward_device_reputations(unique_devices, session, auto_commit=False)
+                escalated = escalate_thousand_if_needed(
+                    bucket_1000, operator_name, category, session, auto_commit=False
+                )
+                if auto_commit:
+                    session.commit()
                 return with_geo({
                     "status": "ACCEPTED",
                     "message": "Micro-100 pool blocked (Trusted Seed trigger)" if is_trusted_seed else ("Micro-100 pool blocked" if not escalated else "Escalated to 1000 pool"),
-                    "blocked": True,
-                    "block_type": "SUBPOOL_1000" if escalated else "MICRO_100",
+                    "blocked": block is not None,
+                    "block_type": ("SUBPOOL_1000" if escalated else "MICRO_100") if block else None,
                     "range_start": bucket_1000 * 1000 if escalated else start_100,
                     "range_end": bucket_1000 * 1000 + 999 if escalated else end_100,
                 })
 
+    if auto_commit:
+        session.commit()
     return with_geo({
         "status": "ACCEPTED",
         "message": f"Report recorded (weight: {total_trust_weight:.1f}/{settings.min_weight_threshold:.1f}, numbers: {len(distinct_numbers)})",
@@ -575,6 +654,7 @@ def handle_false_positive_report(
     reason: str,
     session: Session,
     client_ip: str | None = None,
+    auto_commit: bool = True,
 ) -> dict:
     """
     Process false positive / amnesty signal:
@@ -583,6 +663,7 @@ def handle_false_positive_report(
        to lift global server blocks, preventing single-actor / spammer sabotage.
     """
     now = utc_now_naive()
+    clean_fp_hash = device_hash.lower().strip()
     subnet_prefix = extract_subnet_prefix(client_ip)
 
     # Check duplicate submission from same device in the last 7 days
@@ -590,18 +671,18 @@ def handle_false_positive_report(
         session.query(FalsePositiveReport)
         .filter(
             FalsePositiveReport.phone_number == phone_number,
-            FalsePositiveReport.device_hash == device_hash,
+            FalsePositiveReport.device_hash == clean_fp_hash,
             FalsePositiveReport.created_at >= now - timedelta(days=7),
         )
         .first()
     )
 
     if not existing_fp:
-        rep = get_or_create_device_reputation(device_hash, session)
+        rep = get_or_create_device_reputation(clean_fp_hash, session, auto_commit=False)
         trust_weight = rep.trust_score if rep else settings.default_device_trust_score
         fp = FalsePositiveReport(
             phone_number=phone_number,
-            device_hash=device_hash,
+            device_hash=clean_fp_hash,
             client_ip=client_ip,
             subnet_prefix=subnet_prefix,
             trust_weight=trust_weight,
@@ -609,7 +690,7 @@ def handle_false_positive_report(
             created_at=now,
         )
         session.add(fp)
-        session.commit()
+        session.flush()
 
     block = (
         session.query(ActiveBlock)
@@ -622,6 +703,8 @@ def handle_false_positive_report(
     )
 
     if not block:
+        if auto_commit:
+            session.commit()
         return {
             "status": "RECORDED",
             "message": "False positive recorded (number was not in active block)",
@@ -648,7 +731,6 @@ def handle_false_positive_report(
 
     # Edge Case 2 & Phase 6.3: Quorum evaluation
     # Founder / Trusted seed devices possess immediate administrative amnesty authority
-    clean_fp_hash = device_hash.lower().strip()
     is_trusted_seed = clean_fp_hash in settings.trusted_seed_devices
 
     if is_trusted_seed:
@@ -671,7 +753,9 @@ def handle_false_positive_report(
             category=block.category,
             created_at=now,
         ))
-        session.commit()
+        session.flush()
+        if auto_commit:
+            session.commit()
         logger.info(
             f"AMNESTY QUORUM MET: Unblocked {block.block_type} [{block.range_start}..{block.range_end}] "
             f"(devices={len(unique_devices)}, subnets={len(unique_subnets)}, weight={total_trust_weight:.1f})"
@@ -685,6 +769,8 @@ def handle_false_positive_report(
             "range_end": block.range_end,
         }
 
+    if auto_commit:
+        session.commit()
     return {
         "status": "AMNESTY_VOTE_RECORDED",
         "message": (

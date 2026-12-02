@@ -28,6 +28,19 @@
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
 
+    <!-- Explicit package visibility queries for Ad-ID & VPN client detection -->
+    <queries>
+        <package android:name="com.google.android.gms" />
+        <package android:name="com.huawei.hwid" />
+        <package android:name="com.huawei.hms" />
+        <intent>
+            <action android:name="android.net.VpnService" />
+        </intent>
+        <intent>
+            <action android:name="com.google.android.gms.ads.identifier.service.START" />
+        </intent>
+    </queries>
+
     <application
         android:name=".AntiSpamApplication"
         android:allowBackup="false"
@@ -57,6 +70,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="content" />
                 <data android:scheme="file" />
+                <data android:mimeType="application/octet-stream" />
                 <data android:mimeType="*/*" />
                 <data android:pathPattern=".*\\.aspb" />
             </intent-filter>
@@ -86,7 +100,7 @@
         <service
             android:name=".privacy.MessengerCallGuardService"
             android:exported="true"
-            android:label="AntiSpam: Защита звонков в мессенджерах"
+            android:label="@string/messenger_guard_service_label"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
@@ -97,7 +111,7 @@
         <service
             android:name=".privacy.MessengerAccessibilityGuardService"
             android:exported="true"
-            android:label="AntiSpam: Автосброс в мессенджерах"
+            android:label="@string/messenger_accessibility_service_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
@@ -111,7 +125,7 @@
         <service
             android:name=".service.DeliveryTileService"
             android:icon="@android:drawable/ic_dialog_info"
-            android:label="Жду курьера"
+            android:label="@string/delivery_tile_label"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
             android:exported="true">
             <intent-filter>

@@ -241,12 +241,21 @@ class MessengerCallGuardService : NotificationListenerService() {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
-                @Suppress("DEPRECATION")
-                declinePi = notification.extras?.getParcelable(Notification.EXTRA_DECLINE_INTENT)
-                @Suppress("DEPRECATION")
-                val answerPi = notification.extras?.getParcelable<PendingIntent>(Notification.EXTRA_ANSWER_INTENT)
-                @Suppress("DEPRECATION")
-                val hangUpPi = notification.extras?.getParcelable<PendingIntent>(Notification.EXTRA_HANG_UP_INTENT)
+                val extras = notification.extras
+                val answerPi: PendingIntent?
+                val hangUpPi: PendingIntent?
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    declinePi = extras?.getParcelable(Notification.EXTRA_DECLINE_INTENT, PendingIntent::class.java)
+                    answerPi = extras?.getParcelable(Notification.EXTRA_ANSWER_INTENT, PendingIntent::class.java)
+                    hangUpPi = extras?.getParcelable(Notification.EXTRA_HANG_UP_INTENT, PendingIntent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    declinePi = extras?.getParcelable(Notification.EXTRA_DECLINE_INTENT)
+                    @Suppress("DEPRECATION")
+                    answerPi = extras?.getParcelable(Notification.EXTRA_ANSWER_INTENT)
+                    @Suppress("DEPRECATION")
+                    hangUpPi = extras?.getParcelable(Notification.EXTRA_HANG_UP_INTENT)
+                }
                 if (answerPi != null) {
                     hasAnswerAction = true
                 }

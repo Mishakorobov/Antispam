@@ -33,7 +33,7 @@ class ReportItem(BaseModel):
 
 class BatchReportRequest(BaseModel):
     device_hash: str = Field(..., min_length=16, max_length=64)
-    reports: list[ReportItem]
+    reports: list[ReportItem] = Field(..., min_length=1, max_length=100)
 
 class BatchReportResponse(BaseModel):
     status: str

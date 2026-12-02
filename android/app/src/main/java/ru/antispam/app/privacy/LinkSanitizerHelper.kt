@@ -80,37 +80,47 @@ object LinkSanitizerHelper {
             )
         }
 
-        var resultText = nonNullRaw
+        val sb = StringBuilder()
+        var lastIndex = 0
         val allRemovedParams = mutableListOf<String>()
         var hasAnySanitization = false
         var isPhishingThreat = false
         var phishingReason: String? = null
 
         for (match in rawMatches) {
-            // Trim trailing punctuation marks that often trail a URL in chat prose
-            var urlStr = match.value
-            while (urlStr.isNotEmpty() && urlStr.last() in charArrayOf('.', ',', ';', '!', ')', ']', '>')) {
-                urlStr = urlStr.dropLast(1)
-            }
-            if (urlStr.isEmpty()) continue
+            val start = match.range.first
+            val endExclusive = match.range.last + 1
 
+            // Trim trailing punctuation marks that often trail a URL in chat prose
+            var urlEnd = endExclusive
+            while (urlEnd > start && nonNullRaw[urlEnd - 1] in charArrayOf('.', ',', ';', '!', ')', ']', '>')) {
+                urlEnd--
+            }
+            if (urlEnd <= start) continue
+
+            val urlStr = nonNullRaw.substring(start, urlEnd)
             val singleResult = sanitizeSingleUrl(urlStr)
 
+            sb.append(nonNullRaw, lastIndex, start)
             if (singleResult.wasSanitized) {
-                resultText = resultText.replace(urlStr, singleResult.sanitizedUrl)
+                sb.append(singleResult.sanitizedUrl)
                 allRemovedParams.addAll(singleResult.removedParams)
                 hasAnySanitization = true
+            } else {
+                sb.append(urlStr)
             }
+            lastIndex = urlEnd
 
             if (singleResult.isPhishingThreat) {
                 isPhishingThreat = true
                 phishingReason = singleResult.phishingReason
             }
         }
+        sb.append(nonNullRaw, lastIndex, nonNullRaw.length)
 
         return SanitizedLinkResult(
             originalText = nonNullRaw,
-            sanitizedText = resultText,
+            sanitizedText = sb.toString(),
             wasSanitized = hasAnySanitization,
             removedParams = allRemovedParams.distinct(),
             isPhishingThreat = isPhishingThreat,
@@ -161,6 +171,7 @@ object LinkSanitizerHelper {
         }
 
         val pairs = queryPart.split("&").filter { it.isNotBlank() }
+        val hasToParam = pairs.any { it.substringBefore("=").trim().equals("to", ignoreCase = true) }
         val keptPairs = mutableListOf<String>()
         val removedParams = mutableListOf<String>()
 
@@ -168,7 +179,10 @@ object LinkSanitizerHelper {
             val key = pair.substringBefore("=").trim()
             val lowerKey = key.lowercase()
 
-            if (TRACKING_PARAMETERS.contains(lowerKey) ||
+            // Preserve "from" when paired with "to" (e.g. ?from=USD&to=RUB or ?from=2026-01-01&to=2026-01-31)
+            val isTrackingFrom = lowerKey == "from" && !hasToParam
+            if ((lowerKey != "from" && TRACKING_PARAMETERS.contains(lowerKey)) ||
+                isTrackingFrom ||
                 lowerKey.startsWith("utm_") ||
                 lowerKey.startsWith("yclid") ||
                 lowerKey.startsWith("fbclid") ||
@@ -206,10 +220,17 @@ object LinkSanitizerHelper {
 
     /**
      * Extracts host safely without throwing URISyntaxException for non-ASCII/homoglyph URLs.
+     * Strips userinfo (`user:pass@`) before extracting the real destination host.
      */
     fun extractHost(urlStr: String): String {
         val withoutScheme = urlStr.replaceFirst(Regex("^https?://", RegexOption.IGNORE_CASE), "")
-        val hostPart = withoutScheme.split('/', ':', '?', '#')[0].trim().lowercase()
+        val authority = withoutScheme.split('/', '?', '#')[0].trim()
+        val afterUserInfo = authority.substringAfterLast('@')
+        val hostPart = if (afterUserInfo.startsWith("[")) {
+            afterUserInfo.substringBefore(']').removePrefix("[").trim().lowercase()
+        } else {
+            afterUserInfo.substringBefore(':').trim().lowercase()
+        }
         return try {
             IDN.toUnicode(hostPart)
         } catch (_: Exception) {
@@ -217,10 +238,20 @@ object LinkSanitizerHelper {
         }
     }
 
+    private fun isDomainOrSubdomain(host: String, domain: String): Boolean {
+        return host == domain || host.endsWith(".$domain")
+    }
+
     /**
      * Detects homoglyph attacks (mixed Cyrillic/Latin alphabets) and brand typosquatting.
      */
     fun checkPhishingAndHomoglyphs(urlStr: String): Pair<Boolean, String?> {
+        val authority = urlStr.replaceFirst(Regex("^https?://", RegexOption.IGNORE_CASE), "")
+            .split('/', '?', '#')[0]
+            .trim()
+        if (authority.contains('@')) {
+            return Pair(true, "Обнаружена подмена адреса через '@' (userinfo-фишинг): реальный домен ${extractHost(urlStr)}")
+        }
         val host = extractHost(urlStr)
         if (host.isEmpty()) return Pair(false, null)
 
@@ -233,40 +264,40 @@ object LinkSanitizerHelper {
 
         // 2. Gosuslugi brand spoofing
         if (host.contains("g0suslugi") ||
-            (host.contains("gosuslug") && !host.endsWith("gosuslugi.ru")) ||
-            (host.contains("gos-uslugi") && !host.endsWith("gosuslugi.ru"))
+            (host.contains("gosuslug") && !isDomainOrSubdomain(host, "gosuslugi.ru")) ||
+            (host.contains("gos-uslugi") && !isDomainOrSubdomain(host, "gosuslugi.ru"))
         ) {
             return Pair(true, "Поддельный домен Госуслуг ($host)")
         }
 
         // 3. Sberbank spoofing
-        if ((host.contains("sber-") || host.contains("sberbank-")) &&
-            !host.endsWith("sberbank.ru") && !host.endsWith("sber.ru")
+        if ((host.contains("sber-") || host.contains("sberbank-") || host.contains("sberbank")) &&
+            !isDomainOrSubdomain(host, "sberbank.ru") && !isDomainOrSubdomain(host, "sber.ru")
         ) {
             return Pair(true, "Поддельный домен Сбербанка ($host)")
         }
 
         // 4. T-Bank spoofing
-        if ((host.contains("t-bank-") || host.contains("tbank-login") || host.contains("t-inkoff")) &&
-            !host.endsWith("tbank.ru") && !host.endsWith("tinkoff.ru")
+        if ((host.contains("t-bank-") || host.contains("tbank-login") || host.contains("t-inkoff") || host.contains("tbank")) &&
+            !isDomainOrSubdomain(host, "tbank.ru") && !isDomainOrSubdomain(host, "tinkoff.ru")
         ) {
             return Pair(true, "Поддельный домен Т-Банка ($host)")
         }
 
         // 5. VTB spoofing
         if ((host.contains("vtb-online") || host.contains("vtb-login")) &&
-            !host.endsWith("vtb.ru")
+            !isDomainOrSubdomain(host, "vtb.ru")
         ) {
             return Pair(true, "Поддельный домен ВТБ ($host)")
         }
 
         // 6. Avito spoofing
-        if (host.contains("avito-") && !host.endsWith("avito.ru")) {
+        if (host.contains("avito-") && !isDomainOrSubdomain(host, "avito.ru")) {
             return Pair(true, "Поддельный домен Авито ($host)")
         }
 
         // 7. CDEK spoofing
-        if (host.contains("cdek-") && !host.endsWith("cdek.ru")) {
+        if (host.contains("cdek-") && !isDomainOrSubdomain(host, "cdek.ru")) {
             return Pair(true, "Поддельный домен СДЭК ($host)")
         }
 

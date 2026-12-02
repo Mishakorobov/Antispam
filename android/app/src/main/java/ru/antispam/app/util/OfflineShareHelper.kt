@@ -9,9 +9,11 @@ import androidx.room.withTransaction
 import ru.antispam.app.data.local.AppDatabase
 import ru.antispam.app.data.repository.ParsedAspb
 import ru.antispam.app.data.repository.SyncRepository
+import ru.antispam.app.security.AntiTamperHelper
 import ru.antispam.app.security.AspbCryptoVerifier
 import ru.antispam.app.security.AspbVerificationResult
 import ru.antispam.app.security.DynamicConfigManager
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 
@@ -58,6 +60,7 @@ object OfflineShareHelper {
 
     private const val TAG = "OfflineShareHelper"
     private const val SNAPSHOT_DIR = "snapshots"
+    private const val MAX_ASPB_IMPORT_BYTES = 25 * 1024 * 1024
     const val SNAPSHOT_FILE_NAME = "pools.aspb"
 
     /**
@@ -90,6 +93,10 @@ object OfflineShareHelper {
         context: Context,
         expectedPublicKeyHex: String = AspbCryptoVerifier.DEFAULT_PUBLIC_KEY_HEX
     ): Intent? {
+        if (AntiTamperHelper.isHardBlocked(context)) {
+            Log.e(TAG, "Export blocked: application signature tampered.")
+            return null
+        }
         val file = getSnapshotFile(context)
         if (!file.exists() || file.length() < AspbCryptoVerifier.ASPB_V2_HEADER_SIZE) {
             Log.w(TAG, "Cannot export: snapshot file does not exist or is too short.")
@@ -134,7 +141,19 @@ object OfflineShareHelper {
     ): ImportResult {
         val bytes = try {
             context.contentResolver.openInputStream(uri)?.use { stream ->
-                stream.readBytes()
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(65_536)
+                var total = 0
+                while (true) {
+                    val read = stream.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_ASPB_IMPORT_BYTES) {
+                        return ImportResult.Error("Файл слишком большой (лимит 25 МБ).")
+                    }
+                    out.write(buf, 0, read)
+                }
+                out.toByteArray()
             } ?: return ImportResult.Error("Не удалось прочитать файл по указанному URI.")
         } catch (e: Exception) {
             Log.e(TAG, "Error reading snapshot URI: ${e.message}", e)
@@ -225,8 +244,9 @@ object OfflineShareHelper {
                 db.withTransaction {
                     applyParsedToDaos(poolDao, metaDao, parsed, now)
                 }
-            } catch (_: Exception) {
-                applyParsedToDaos(poolDao, metaDao, parsed, now)
+            } catch (e: Exception) {
+                Log.e(TAG, "Transaction failed during ASPB import: ${e.message}", e)
+                return ImportResult.Error("Ошибка транзакции импорта: ${e.message}", e)
             }
         } else {
             applyParsedToDaos(poolDao, metaDao, parsed, now)
@@ -262,8 +282,15 @@ object OfflineShareHelper {
         parsed: ParsedAspb,
         timestamp: Long
     ) {
-        poolDao.clearAll()
-        poolDao.insertAll(parsed.added)
+        if (parsed.isFullSync) {
+            poolDao.clearAll()
+            poolDao.insertAll(parsed.added)
+        } else {
+            for (rem in parsed.removed) {
+                poolDao.deleteRange(rem.first, rem.second)
+            }
+            poolDao.insertWithAbsorption(parsed.added)
+        }
         metaDao.setValueLong(SyncRepository.KEY_LAST_DELTA_VERSION, parsed.currentVersion)
         metaDao.setValueLong(SyncRepository.KEY_LAST_SYNC_TIMESTAMP, timestamp)
         metaDao.setValueStr(SyncRepository.KEY_LAST_SYNC_SOURCE, "OFFLINE_P2P")

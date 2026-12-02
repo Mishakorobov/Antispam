@@ -95,11 +95,6 @@ class OfflineShareHelperTest {
         bodyBuffer.putInt(0) // 0 removed
         val bodyBytes = bodyBuffer.array()
 
-        val signer = Ed25519Signer()
-        signer.init(true, privKey)
-        signer.update(bodyBytes, 0, bodyBytes.size)
-        val signature = signer.generateSignature()
-
         val flags = (1) or (if (configLen > 0) 4 else 0)
         val headerBuffer = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
         headerBuffer.put("ASPB".toByteArray(Charsets.US_ASCII))
@@ -107,8 +102,15 @@ class OfflineShareHelperTest {
         headerBuffer.putInt(currentVersion)
         headerBuffer.putShort(flags.toShort())
         headerBuffer.putInt(configLen)
+        val headerBytes = headerBuffer.array()
 
-        return headerBuffer.array() + signature + bodyBytes
+        val signedInput = headerBytes + bodyBytes
+        val signer = Ed25519Signer()
+        signer.init(true, privKey)
+        signer.update(signedInput, 0, signedInput.size)
+        val signature = signer.generateSignature()
+
+        return headerBytes + signature + bodyBytes
     }
 
     @Test

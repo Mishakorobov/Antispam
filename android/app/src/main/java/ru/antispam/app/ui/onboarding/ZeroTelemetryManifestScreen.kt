@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -224,7 +225,7 @@ fun ZeroTelemetryManifestScreen(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(52.dp),
+                            .defaultMinSize(minHeight = 52.dp),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AppleBlue,
@@ -240,7 +241,8 @@ fun ZeroTelemetryManifestScreen(
                         Text(
                             text = if (isModal) "Понятно, всё под защитой" else "Принять Манифест и продолжить",
                             fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp
+                            fontSize = 16.sp,
+                            textAlign = TextAlign.Center
                         )
                     }
 
@@ -251,7 +253,7 @@ fun ZeroTelemetryManifestScreen(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(48.dp),
+                            .defaultMinSize(minHeight = 48.dp),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = MaterialTheme.colorScheme.onSurface
@@ -267,7 +269,8 @@ fun ZeroTelemetryManifestScreen(
                         Text(
                             text = "Поделиться Манифестом",
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 15.sp
+                            fontSize = 15.sp,
+                            textAlign = TextAlign.Center
                         )
                     }
                 }
@@ -314,7 +317,8 @@ private fun ManifestHeroHeader() {
             text = "Манифест Нулевой Телеметрии",
             fontSize = 17.sp,
             fontWeight = FontWeight.SemiBold,
-            color = AppleBlue
+            color = AppleBlue,
+            textAlign = TextAlign.Center
         )
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -329,7 +333,8 @@ private fun ManifestHeroHeader() {
                 text = "🛡️ 100% On-Device • Никаких облачных баз",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                color = AppleMintGreen
+                color = AppleMintGreen,
+                textAlign = TextAlign.Center
             )
         }
     }

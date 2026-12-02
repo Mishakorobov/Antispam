@@ -4,8 +4,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -31,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ru.antispam.app.ui.components.AppleGroupedCard
@@ -157,9 +160,10 @@ fun OemBatteryOptimizationBanner(
                     containerColor = if (isIgnored) MaterialTheme.colorScheme.surfaceVariant else AppleBlue
                 ),
                 shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(38.dp)
+                    .defaultMinSize(minHeight = 44.dp)
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
@@ -172,7 +176,8 @@ fun OemBatteryOptimizationBanner(
                     text = "Открыть настройки автозапуска",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (isIgnored) MaterialTheme.colorScheme.onSurfaceVariant else Color.White
+                    color = if (isIgnored) MaterialTheme.colorScheme.onSurfaceVariant else Color.White,
+                    textAlign = TextAlign.Center
                 )
             }
 
@@ -181,15 +186,17 @@ fun OemBatteryOptimizationBanner(
             OutlinedButton(
                 onClick = onDismiss,
                 shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(36.dp)
+                    .defaultMinSize(minHeight = 42.dp)
             ) {
                 Text(
                     text = "Я добавил в неспящие / Скрыть предупреждение",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                    textAlign = TextAlign.Center
                 )
             }
         }

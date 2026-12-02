@@ -14,6 +14,7 @@ import ru.antispam.app.data.local.entity.LocalWhitelistEntity
 import ru.antispam.app.data.remote.NetworkModule
 import ru.antispam.app.data.remote.dto.WhitelistGroupDto
 import ru.antispam.app.data.remote.dto.WhitelistToggleRequestDto
+import ru.antispam.app.privacy.FamilyLockManager
 import ru.antispam.app.util.OfficialWhitelistRegistry
 import ru.antispam.app.util.PhoneNormalizer
 
@@ -22,7 +23,9 @@ data class WhitelistUiState(
     val serverGroups: List<WhitelistGroupDto> = emptyList(),
     val localEntries: List<LocalWhitelistEntity> = emptyList(),
     val isLoading: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isFamilyLockEnabled: Boolean = false,
+    val isDeviceSecure: Boolean = false
 )
 
 class WhitelistViewModel(application: Application) : AndroidViewModel(application) {
@@ -60,11 +63,16 @@ class WhitelistViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
 
+            val isFamilyLock = FamilyLockManager.isFamilyLockEnabled(app)
+            val isSecure = FamilyLockManager.isDeviceSecure(app)
+
             _uiState.update {
                 it.copy(
                     serverGroups = groups,
                     localEntries = locals,
-                    isLoading = false
+                    isLoading = false,
+                    isFamilyLockEnabled = isFamilyLock,
+                    isDeviceSecure = isSecure
                 )
             }
         }

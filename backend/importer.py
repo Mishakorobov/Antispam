@@ -1,5 +1,4 @@
 import time
-from datetime import datetime
 import logging
 from pathlib import Path
 from sqlalchemy import text, func
@@ -67,7 +66,11 @@ def score_small_b2b_sip_aggregators(session: Session) -> None:
     session.commit()
     logger.info(f"Scored {len(small_sip_inns)} INNs and {len(small_sip_cleans)} operator brands as small B2B SIP (<50k capacity)")
 
-def run_sync_pipeline(force_download: bool = False, specific_files: dict[str, Path] | None = None) -> dict:
+def run_sync_pipeline(
+    force_download: bool = False,
+    specific_files: dict[str, Path] | None = None,
+    min_records: int | None = None,
+) -> dict:
     """
     Execute full ETL pipeline:
     1. Initialize tables.
@@ -136,9 +139,12 @@ def run_sync_pipeline(force_download: bool = False, specific_files: dict[str, Pa
         score_small_b2b_sip_aggregators(session)
 
         # Step 4: Data Quality Gate
-        staged_count = session.query(func.count(RegistryRangeStaging.id)).scalar()
-        if staged_count < 100:  # Minimum sanity threshold
-            raise ValueError(f"Data Quality Gate Failed: Too few records ({staged_count}) in staging table.")
+        staged_count = session.query(func.count(RegistryRangeStaging.id)).scalar() or 0
+        required_min = min_records if min_records is not None else settings.min_expected_records
+        if staged_count < required_min:
+            raise ValueError(
+                f"Data Quality Gate Failed: Too few records ({staged_count} < {required_min}) in staging table."
+            )
 
         # Step 5: Atomic Swap
         with engine.begin() as conn:

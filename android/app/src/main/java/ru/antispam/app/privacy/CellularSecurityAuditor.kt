@@ -1,10 +1,13 @@
 package ru.antispam.app.privacy
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import android.telephony.TelephonyManager
+import androidx.core.content.ContextCompat
 import ru.antispam.app.privacy.model.CellularGeneration
 import ru.antispam.app.privacy.model.CellularRiskLevel
 import ru.antispam.app.privacy.model.CellularSecurityReport
@@ -120,7 +123,6 @@ object CellularSecurityAuditor {
     fun openCellularSettings(context: Context): Boolean {
         val intents = listOf(
             Intent(Settings.ACTION_NETWORK_OPERATOR_SETTINGS),
-            Intent("android.settings.NETWORK_OPERATOR_SETTINGS"),
             Intent(Settings.ACTION_DATA_ROAMING_SETTINGS),
             Intent(Settings.ACTION_WIRELESS_SETTINGS),
             Intent(Settings.ACTION_SETTINGS)
@@ -139,6 +141,13 @@ object CellularSecurityAuditor {
      * Audits current cellular connection security, detecting potential 2G downgrade attacks.
      */
     fun auditCellularSecurity(context: Context): CellularSecurityReport {
+        val hasPhonePerm = mockNetworkTypeProvider != null ||
+            try {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) ==
+                    PackageManager.PERMISSION_GRANTED
+            } catch (_: Exception) {
+                false
+            }
         val networkType = mockNetworkTypeProvider?.invoke() ?: getActiveNetworkType(context)
         val generation = mapNetworkTypeToGeneration(networkType)
         val networkTypeName = getNetworkTypeName(networkType)
@@ -148,11 +157,12 @@ object CellularSecurityAuditor {
         val is2G = generation == CellularGeneration.GEN_2G
         val riskLevel = when {
             is2G -> CellularRiskLevel.CRITICAL
-            generation == CellularGeneration.GEN_3G -> CellularRiskLevel.WARNING
+            generation == CellularGeneration.GEN_3G || !hasPhonePerm -> CellularRiskLevel.WARNING
             else -> CellularRiskLevel.SAFE
         }
 
         val summary = when {
+            !hasPhonePerm -> "Нет разрешения READ_PHONE_STATE: невозможно проверить защиту от принудительного понижения до 2G (IMSI-Catcher)."
             is2G -> "Внимание: Подключение работает через незащищенную сеть 2G (GSM/EDGE)! Возможна атака с использованием ложной базовой станции (IMSI-Catcher) с перехватом звонков и СМС из радиоэфира."
             generation == CellularGeneration.GEN_3G -> "Соединение 3G: поддерживается базовая взаимная аутентификация, но стандарт устаревает. При наличии VoLTE рекомендуется отключить 2G для блокировки атак принудительного понижения."
             generation == CellularGeneration.GEN_4G_LTE || generation == CellularGeneration.GEN_5G -> "Соединение 4G/5G защищено современным шифрованием (AES / SNOW 3G). Превентивное отключение 2G защищает от IMSI-Catcher, но требует обязательной активности VoLTE для звонков."

@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,30 +42,31 @@ object SpeakerphoneMonitor {
     private var deviceCallback: AudioDeviceCallback? = null
     private var pollingJob: Job? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val monitorScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
     @Synchronized
     fun startMonitoring(context: Context) {
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-
-        // Clean up any previous listener/polling loop if called repeatedly
-        if (deviceCallback != null || pollingJob != null) {
-            stopMonitoring(context)
+        if (deviceCallback != null || pollingJob?.isActive == true) {
+            return
         }
 
-        ensureAlertChannel(context)
+        val appContext = context.applicationContext ?: context
+        val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+
+        ensureAlertChannel(appContext)
 
         // 1. Check initial state
-        checkSpeakerphoneState(context, audioManager)
+        checkSpeakerphoneState(appContext, audioManager)
 
         // 2. Register hardware device change callback
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val callback = object : AudioDeviceCallback() {
                 override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-                    checkSpeakerphoneState(context, audioManager)
+                    checkSpeakerphoneState(appContext, audioManager)
                 }
 
                 override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-                    checkSpeakerphoneState(context, audioManager)
+                    checkSpeakerphoneState(appContext, audioManager)
                 }
             }
             deviceCallback = callback
@@ -72,10 +74,10 @@ object SpeakerphoneMonitor {
         }
 
         // 3. Lightweight polling loop during the call to capture toggles in the system dialer
-        pollingJob = CoroutineScope(Dispatchers.Default).launch {
+        pollingJob = monitorScope.launch {
             while (isActive) {
                 delay(1500)
-                checkSpeakerphoneState(context, audioManager)
+                checkSpeakerphoneState(appContext, audioManager)
             }
         }
         Log.d(TAG, "SpeakerphoneMonitor started")
@@ -95,8 +97,14 @@ object SpeakerphoneMonitor {
         }
     }
 
+    @Synchronized
     private fun checkSpeakerphoneState(context: Context, audioManager: AudioManager) {
-        val isSpeaker = audioManager.isSpeakerphoneOn
+        val isSpeaker = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.communicationDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn
+        }
         if (_isSpeakerphoneOn.value != isSpeaker) {
             _isSpeakerphoneOn.value = isSpeaker
             if (isSpeaker) {
@@ -133,7 +141,8 @@ object SpeakerphoneMonitor {
 
     @Synchronized
     fun stopMonitoring(context: Context) {
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val appContext = context.applicationContext ?: context
+        val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && deviceCallback != null && audioManager != null) {
             try {
                 audioManager.unregisterAudioDeviceCallback(deviceCallback!!)
@@ -146,7 +155,7 @@ object SpeakerphoneMonitor {
         pollingJob = null
         _isSpeakerphoneOn.value = false
         _warningMessage.value = null
-        dismissSpeakerWarningNotification(context)
+        dismissSpeakerWarningNotification(appContext)
         Log.d(TAG, "SpeakerphoneMonitor stopped")
     }
 }

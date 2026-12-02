@@ -1,31 +1,44 @@
 package ru.antispam.app.ui.privacy
 
 import android.app.Activity
-import android.os.Build
+import android.content.Intent
+import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Fingerprint
@@ -51,10 +64,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,15 +77,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ru.antispam.app.data.local.entity.VaultCallRecordEntity
 import ru.antispam.app.privacy.AppPrivacyRisk
+import ru.antispam.app.privacy.FamilyLockManager
 import ru.antispam.app.privacy.MessengerGuardMode
 import ru.antispam.app.privacy.PrivacyCategory
 import ru.antispam.app.privacy.PrivacyRiskLevel
@@ -110,17 +129,119 @@ import ru.antispam.app.ui.theme.AppleOrange
 import ru.antispam.app.ui.theme.ApplePurple
 import ru.antispam.app.ui.theme.AppleRed
 
-@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun PrivacyShieldScreen(
     viewModel: PrivacyShieldViewModel,
     modifier: Modifier = Modifier
 ) {
-    val state by viewModel.uiState.collectAsState()
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
 
-    var coachmarkApp by remember { mutableStateOf<AppPrivacyRisk?>(null) }
+    var pendingActionKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var showNoSecurityDialog by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(state.toastMessage) {
+        val msg = state.toastMessage ?: return@LaunchedEffect
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        viewModel.clearToastMessage()
+    }
+
+    val executePendingAction: (String) -> Unit = { key ->
+        when {
+            key == "UNLOCK_VAULT" -> {
+                viewModel.unlockVault()
+                Toast.makeText(context, "Сейф разблокирован", Toast.LENGTH_SHORT).show()
+            }
+            key == "DISABLE_MIC_GUARD" -> viewModel.toggleMicGuard(false)
+            key == "DISABLE_JAMMER" -> viewModel.toggleJammerAutoEnabled(false)
+            key == "DISABLE_VIP_MODE" -> viewModel.toggleVipMode(false)
+            key == "DISABLE_FOREIGN_PLUS7" -> viewModel.toggleBlockForeignPlus7(false)
+            key == "DISABLE_MESSENGER_GUARD" -> viewModel.toggleMessengerGuard(false)
+            key.startsWith("MESSENGER_MODE:") -> {
+                val modeName = key.removePrefix("MESSENGER_MODE:")
+                val mode = MessengerGuardMode.entries.firstOrNull { it.name == modeName }
+                if (mode != null) viewModel.setMessengerGuardMode(mode)
+            }
+            key == "DISABLE_CLIPBOARD_GUARD" -> viewModel.toggleClipboardGuard(false)
+            key == "DISABLE_LINK_SANITIZER" -> viewModel.toggleLinkSanitizer(false)
+            key == "DISABLE_CALL_VAULT" -> viewModel.toggleCallVault(false)
+            key == "DISABLE_VAULT_EXCLUDE_TRUSTED" -> viewModel.toggleVaultExcludeTrusted(false)
+        }
+    }
+
+    val authLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val actionKey = pendingActionKey
+        pendingActionKey = null
+        if (result.resultCode == Activity.RESULT_OK && actionKey != null) {
+            executePendingAction(actionKey)
+        } else {
+            Toast.makeText(context, "Подтверждение отклонено: доступ защищён", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val requestAuthAction: (String, String, String) -> Unit = { title, description, actionKey ->
+        if (!FamilyLockManager.isDeviceSecure(context)) {
+            pendingActionKey = null
+            showNoSecurityDialog = true
+        } else {
+            val intent = FamilyLockManager.createConfirmDeviceCredentialIntent(
+                context = context,
+                title = title,
+                description = description
+            )
+            if (intent != null) {
+                pendingActionKey = actionKey
+                authLauncher.launch(intent)
+            } else {
+                pendingActionKey = null
+                showNoSecurityDialog = true
+            }
+        }
+    }
+
+    if (showNoSecurityDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                pendingActionKey = null
+                showNoSecurityDialog = false
+            },
+            title = { Text(text = "Требуется блокировка экрана", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(text = "Для открытия Сейфа звонков и изменения защищённых параметров при активном «Семейном замке» установите PIN-код, пароль или биометрию в настройках Android.")
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingActionKey = null
+                        showNoSecurityDialog = false
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+                        } catch (_: Exception) {
+                            Toast.makeText(context, "Откройте Настройки → Безопасность", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                ) {
+                    Text("Настройки безопасности", color = AppleBlue, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingActionKey = null
+                        showNoSecurityDialog = false
+                    }
+                ) {
+                    Text("Закрыть", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                }
+            }
+        )
+    }
 
     // Instant verification upon returning from system settings
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -136,17 +257,20 @@ fun PrivacyShieldScreen(
         }
     }
 
+    val statusBarTopPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(top = statusBarTopPadding + 8.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
-            Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = "Приватность линии",
-                fontSize = 32.sp,
+                fontSize = 28.sp,
+                lineHeight = 34.sp,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onBackground
             )
@@ -159,45 +283,44 @@ fun PrivacyShieldScreen(
         }
 
         // Magnetic Onboarding Revocation Success Banner
-        if (state.revocationSuccessMessage != null) {
+        val revocationMsg = state.revocationSuccessMessage
+        if (revocationMsg != null) {
             item {
-                AnimatedVisibility(visible = true, enter = fadeIn(), exit = fadeOut()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(AppleMintGreen.copy(alpha = 0.15f))
-                            .padding(16.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = "Success",
-                                tint = AppleMintGreen,
-                                modifier = Modifier.size(26.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(AppleMintGreen.copy(alpha = 0.15f))
+                        .padding(16.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = "Успешно",
+                            tint = AppleMintGreen,
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Доступ ограничен!",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = AppleMintGreen
                             )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Доступ ограничен!",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = AppleMintGreen
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = state.revocationSuccessMessage!!,
-                                    fontSize = 13.sp,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                            IconButton(onClick = { viewModel.clearRevocationBanner() }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = "Dismiss",
-                                    tint = AppleMintGreen
-                                )
-                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = revocationMsg,
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        IconButton(onClick = { viewModel.clearRevocationBanner() }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Закрыть",
+                                tint = AppleMintGreen
+                            )
                         }
                     }
                 }
@@ -205,37 +328,36 @@ fun PrivacyShieldScreen(
         }
 
         // Phase 8.2: 2FA Clipboard Shredded Notification Banner
-        if (state.clipboardShreddedAlert != null) {
+        val clipboardMsg = state.clipboardShreddedAlert
+        if (clipboardMsg != null) {
             item {
-                AnimatedVisibility(visible = true, enter = fadeIn(), exit = fadeOut()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(AppleMintGreen.copy(alpha = 0.15f))
-                            .padding(16.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(AppleMintGreen.copy(alpha = 0.15f))
+                        .padding(16.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentPaste,
+                            contentDescription = "Буфер очищен",
+                            tint = AppleMintGreen,
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = clipboardMsg,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { viewModel.clearClipboardAlert() }) {
                             Icon(
-                                imageVector = Icons.Rounded.ContentPaste,
-                                contentDescription = "Clipboard Shredded",
-                                tint = AppleMintGreen,
-                                modifier = Modifier.size(26.dp)
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Закрыть",
+                                tint = AppleMintGreen
                             )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text(
-                                text = state.clipboardShreddedAlert!!,
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f)
-                            )
-                            IconButton(onClick = { viewModel.clearClipboardAlert() }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = "Dismiss",
-                                    tint = AppleMintGreen
-                                )
-                            }
                         }
                     }
                 }
@@ -243,45 +365,44 @@ fun PrivacyShieldScreen(
         }
 
         // Phase 12.4: Phishing Link Detected in Clipboard Alert Banner
-        if (state.phishingLinkAlert != null) {
+        val phishingMsg = state.phishingLinkAlert
+        if (phishingMsg != null) {
             item {
-                AnimatedVisibility(visible = true, enter = fadeIn(), exit = fadeOut()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(AppleRed.copy(alpha = 0.15f))
-                            .padding(16.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.Warning,
-                                contentDescription = "Phishing Alert",
-                                tint = AppleRed,
-                                modifier = Modifier.size(26.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(AppleRed.copy(alpha = 0.15f))
+                        .padding(16.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = "Предупреждение о фишинге",
+                            tint = AppleRed,
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Фишинговая ссылка в буфере!",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = AppleRed
                             )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Фишинговая ссылка в буфере!",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = AppleRed
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = state.phishingLinkAlert!!,
-                                    fontSize = 13.sp,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                            IconButton(onClick = { viewModel.clearPhishingAlert() }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = "Dismiss",
-                                    tint = AppleRed
-                                )
-                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = phishingMsg,
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        IconButton(onClick = { viewModel.clearPhishingAlert() }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Закрыть",
+                                tint = AppleRed
+                            )
                         }
                     }
                 }
@@ -353,7 +474,13 @@ fun PrivacyShieldScreen(
 
                     Switch(
                         checked = state.isMicGuardEnabled,
-                        onCheckedChange = { viewModel.toggleMicGuard(it) },
+                        onCheckedChange = {
+                            if (state.isFamilyLockEnabled && !it) {
+                                requestAuthAction("Семейный замок: Защита микрофона", "Подтвердите личность для отключения защиты", "DISABLE_MIC_GUARD")
+                            } else {
+                                viewModel.toggleMicGuard(it)
+                            }
+                        },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = AppleBlue
@@ -407,7 +534,13 @@ fun PrivacyShieldScreen(
 
                     Switch(
                         checked = state.isJammerAutoEnabled,
-                        onCheckedChange = { viewModel.toggleJammerAutoEnabled(it) },
+                        onCheckedChange = {
+                            if (state.isFamilyLockEnabled && !it) {
+                                requestAuthAction("Семейный замок: Zero-Buffer", "Подтвердите личность для отключения подавления", "DISABLE_JAMMER")
+                            } else {
+                                viewModel.toggleJammerAutoEnabled(it)
+                            }
+                        },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = AppleOrange
@@ -469,7 +602,11 @@ fun PrivacyShieldScreen(
                         checked = state.isVipModeActive,
                         onCheckedChange = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.toggleVipMode(it)
+                            if (state.isFamilyLockEnabled && !it) {
+                                requestAuthAction("Семейный замок: Только контакты", "Подтвердите личность для отключения режима", "DISABLE_VIP_MODE")
+                            } else {
+                                viewModel.toggleVipMode(it)
+                            }
                         },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
@@ -528,7 +665,11 @@ fun PrivacyShieldScreen(
                         checked = state.isBlockForeignPlus7Active,
                         onCheckedChange = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.toggleBlockForeignPlus7(it)
+                            if (state.isFamilyLockEnabled && !it) {
+                                requestAuthAction("Семейный замок: Фильтр +7", "Подтвердите личность для отключения фильтра", "DISABLE_FOREIGN_PLUS7")
+                            } else {
+                                viewModel.toggleBlockForeignPlus7(it)
+                            }
                         },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
@@ -590,7 +731,11 @@ fun PrivacyShieldScreen(
                             checked = state.isMessengerGuardEnabled,
                             onCheckedChange = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                viewModel.toggleMessengerGuard(it)
+                                if (state.isFamilyLockEnabled && !it) {
+                                    requestAuthAction("Семейный замок: Защита мессенджеров", "Подтвердите личность для отключения защиты", "DISABLE_MESSENGER_GUARD")
+                                } else {
+                                    viewModel.toggleMessengerGuard(it)
+                                }
                             },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = Color.White,
@@ -616,7 +761,11 @@ fun PrivacyShieldScreen(
                                     )
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        viewModel.setMessengerGuardMode(mode)
+                                        if (state.isFamilyLockEnabled && !selected) {
+                                            requestAuthAction("Семейный замок: Режим мессенджеров", "Подтвердите личность для смены режима", "MESSENGER_MODE:${mode.name}")
+                                        } else {
+                                            viewModel.setMessengerGuardMode(mode)
+                                        }
                                     }
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
@@ -659,33 +808,88 @@ fun PrivacyShieldScreen(
                         }
 
                         // Permission status & quick setup buttons
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = { viewModel.openMessengerNotificationAccess() },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
+                        val isLargeFont = LocalDensity.current.fontScale >= 1.25f
+                        if (isLargeFont) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    text = if (state.isMessengerNotifAccessGranted) "✅ Уведомления: ВКЛ" else "⚠️ Вкл. уведомления",
-                                    fontSize = 12.sp,
-                                    color = if (state.isMessengerNotifAccessGranted) AppleMintGreen else AppleOrange,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                                OutlinedButton(
+                                    onClick = { viewModel.openMessengerNotificationAccess() },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 44.dp),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text(
+                                        text = if (state.isMessengerNotifAccessGranted) "✅ Уведомления: ВКЛ" else "⚠️ Вкл. уведомления",
+                                        fontSize = 12.sp,
+                                        color = if (state.isMessengerNotifAccessGranted) AppleMintGreen else AppleOrange,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.openMessengerAccessibilityAccess() },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 44.dp),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text(
+                                        text = if (state.isMessengerA11yAccessGranted) "✅ Автосброс: ВКЛ" else "Автосброс экрана",
+                                        fontSize = 12.sp,
+                                        color = if (state.isMessengerA11yAccessGranted) AppleMintGreen else AppleBlue,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
                             }
-                            OutlinedButton(
-                                onClick = { viewModel.openMessengerAccessibilityAccess() },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(IntrinsicSize.Min),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    text = if (state.isMessengerA11yAccessGranted) "✅ Автосброс: ВКЛ" else "Автосброс экрана",
-                                    fontSize = 12.sp,
-                                    color = if (state.isMessengerA11yAccessGranted) AppleMintGreen else AppleBlue,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                                OutlinedButton(
+                                    onClick = { viewModel.openMessengerNotificationAccess() },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .defaultMinSize(minHeight = 42.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text(
+                                        text = if (state.isMessengerNotifAccessGranted) "✅ Уведомления: ВКЛ" else "⚠️ Вкл. уведомления",
+                                        fontSize = 12.sp,
+                                        color = if (state.isMessengerNotifAccessGranted) AppleMintGreen else AppleOrange,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.openMessengerAccessibilityAccess() },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .defaultMinSize(minHeight = 42.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text(
+                                        text = if (state.isMessengerA11yAccessGranted) "✅ Автосброс: ВКЛ" else "Автосброс экрана",
+                                        fontSize = 12.sp,
+                                        color = if (state.isMessengerA11yAccessGranted) AppleMintGreen else AppleBlue,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
@@ -763,7 +967,11 @@ fun PrivacyShieldScreen(
                         checked = state.isClipboardGuardEnabled,
                         onCheckedChange = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.toggleClipboardGuard(it)
+                            if (state.isFamilyLockEnabled && !it) {
+                                requestAuthAction("Семейный замок: Шредер буфера 2FA", "Подтвердите личность для отключения шредера", "DISABLE_CLIPBOARD_GUARD")
+                            } else {
+                                viewModel.toggleClipboardGuard(it)
+                            }
                         },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
@@ -844,7 +1052,11 @@ fun PrivacyShieldScreen(
                         checked = state.isLinkSanitizerEnabled,
                         onCheckedChange = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.toggleLinkSanitizer(it)
+                            if (state.isFamilyLockEnabled && !it) {
+                                requestAuthAction("Семейный замок: Очистка ссылок", "Подтвердите личность для отключения", "DISABLE_LINK_SANITIZER")
+                            } else {
+                                viewModel.toggleLinkSanitizer(it)
+                            }
                         },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
@@ -858,37 +1070,35 @@ fun PrivacyShieldScreen(
         // Speakerphone Warning Banner
         if (state.isSpeakerphoneOn || state.speakerphoneWarning != null) {
             item {
-                AnimatedVisibility(visible = true, enter = fadeIn(), exit = fadeOut()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(AppleOrange.copy(alpha = 0.12f))
-                            .padding(16.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.Warning,
-                                contentDescription = "Speaker Warning",
-                                tint = AppleOrange,
-                                modifier = Modifier.size(24.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(AppleOrange.copy(alpha = 0.12f))
+                        .padding(16.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = "Предупреждение о громкой связи",
+                            tint = AppleOrange,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "Внимание: Громкая связь активна",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = AppleOrange
                             )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column {
-                                Text(
-                                    text = "Внимание: Громкая связь активна",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = AppleOrange
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = "Голос собеседника звучит через динамик и физически доступен микрофонам сторонних приложений.",
-                                    fontSize = 13.sp,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    lineHeight = 17.sp
-                                )
-                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Голос собеседника звучит через динамик и физически доступен микрофонам сторонних приложений.",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                lineHeight = 17.sp
+                            )
                         }
                     }
                 }
@@ -896,14 +1106,13 @@ fun PrivacyShieldScreen(
         }
 
         // 2. Alert Banner (if microphone capture by 3rd party was detected)
-        if (state.lastAlertMessage != null) {
+        val micAlertMsg = state.lastAlertMessage
+        if (micAlertMsg != null) {
             item {
-                AnimatedVisibility(visible = true, enter = fadeIn(), exit = fadeOut()) {
-                    SurfaceAlertBanner(
-                        alertText = state.lastAlertMessage!!,
-                        onDismiss = { viewModel.clearAlert() }
-                    )
-                }
+                SurfaceAlertBanner(
+                    alertText = micAlertMsg,
+                    onDismiss = { viewModel.clearAlert() }
+                )
             }
         }
 
@@ -945,9 +1154,10 @@ fun PrivacyShieldScreen(
 
         // Risk Category Count Pills (Unified Threat Groups)
         item {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 RiskPill(
                     label = "🔴 Критические",
@@ -1203,7 +1413,13 @@ fun PrivacyShieldScreen(
 
                     Switch(
                         checked = state.isVaultEnabled,
-                        onCheckedChange = { viewModel.toggleCallVault(it) },
+                        onCheckedChange = {
+                            if (state.isFamilyLockEnabled && !it) {
+                                requestAuthAction("Семейный замок: Сейф звонков", "Подтвердите личность для отключения Сейфа", "DISABLE_CALL_VAULT")
+                            } else {
+                                viewModel.toggleCallVault(it)
+                            }
+                        },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = ApplePurple
@@ -1235,7 +1451,13 @@ fun PrivacyShieldScreen(
                         Spacer(modifier = Modifier.width(8.dp))
                         Switch(
                             checked = state.isVaultExcludeTrusted,
-                            onCheckedChange = { viewModel.toggleVaultExcludeTrusted(it) },
+                            onCheckedChange = {
+                                if (state.isFamilyLockEnabled && !it) {
+                                    requestAuthAction("Семейный замок: Исключения Сейфа", "Подтвердите личность для изменения параметра", "DISABLE_VAULT_EXCLUDE_TRUSTED")
+                                } else {
+                                    viewModel.toggleVaultExcludeTrusted(it)
+                                }
+                            },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = Color.White,
                                 checkedTrackColor = ApplePurple
@@ -1248,7 +1470,7 @@ fun PrivacyShieldScreen(
                     AppleHairlineDivider()
 
                     if (!state.isVaultUnlocked) {
-                        // Blurred Lock Overlay with Biometric Unlock Button
+                        // Blurred Lock Overlay with Biometric/PIN Unlock Button
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1260,7 +1482,7 @@ fun PrivacyShieldScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Fingerprint,
-                                    contentDescription = "Biometric Lock",
+                                    contentDescription = "Биометрическая блокировка",
                                     tint = ApplePurple,
                                     modifier = Modifier.size(44.dp)
                                 )
@@ -1280,9 +1502,11 @@ fun PrivacyShieldScreen(
                                 Button(
                                     onClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        // Trigger Biometric authentication
-                                        viewModel.unlockVault()
-                                        Toast.makeText(context, "Сейф разблокирован", Toast.LENGTH_SHORT).show()
+                                        requestAuthAction(
+                                            "Сейф звонков",
+                                            "Подтвердите личность PIN-кодом или биометрией для просмотра скрытых вызовов",
+                                            "UNLOCK_VAULT"
+                                        )
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = ApplePurple),
                                     shape = RoundedCornerShape(10.dp)
@@ -1293,33 +1517,37 @@ fun PrivacyShieldScreen(
                         }
                     } else {
                         // Unlocked View
-                        Row(
+                        FlowRow(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
                                 text = "В сейфе: ${state.vaultCalls.size} вызовов",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
+                                modifier = Modifier.align(Alignment.CenterVertically)
                             )
+                            Spacer(modifier = Modifier.weight(1f))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = { viewModel.lockVault() },
                                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                                    shape = RoundedCornerShape(8.dp)
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
-                                    Text(text = "Заблокировать", fontSize = 11.sp, color = ApplePurple)
+                                    Text(text = "Заблокировать", fontSize = 11.sp, color = ApplePurple, maxLines = 1)
                                 }
                                 Button(
                                     onClick = { viewModel.clearVault() },
                                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                                    shape = RoundedCornerShape(8.dp)
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
-                                    Text(text = "Очистить", fontSize = 11.sp, color = AppleRed)
+                                    Text(text = "Очистить", fontSize = 11.sp, color = AppleRed, maxLines = 1)
                                 }
                             }
                         }
@@ -1354,66 +1582,6 @@ fun PrivacyShieldScreen(
             }
             Spacer(modifier = Modifier.height(24.dp))
         }
-    }
-
-    // Coachmark Dialog before redirecting to system settings
-    coachmarkApp?.let { app ->
-        AlertDialog(
-            onDismissRequest = { coachmarkApp = null },
-            icon = {
-                Icon(
-                    imageVector = Icons.Rounded.Security,
-                    contentDescription = null,
-                    tint = AppleBlue,
-                    modifier = Modifier.size(32.dp)
-                )
-            },
-            title = {
-                Text(
-                    text = "Ограничение доступа к звонкам",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Column {
-                    Text(
-                        text = "Для приложения «${app.appName}» откроется системное меню Android.",
-                        fontSize = 14.sp
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "👉 Нажмите: Разрешения → Телефон → Запретить.",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = AppleBlue
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "После возврата AntiSpam автоматически проверит результат.",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val target = app
-                        coachmarkApp = null
-                        viewModel.preparePermissionRevocation(target.appName, target.packageName)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = AppleBlue)
-                ) {
-                    Text(text = "Перейти в настройки", color = Color.White)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { coachmarkApp = null }) {
-                    Text(text = "Отмена")
-                }
-            }
-        )
     }
 
     // Phase 9.2: VPN Masking Setup Guide Dialog
@@ -1531,6 +1699,7 @@ private fun RiskPill(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AppRiskCardItem(
     app: AppPrivacyRisk,
@@ -1558,6 +1727,8 @@ private fun AppRiskCardItem(
                     )
                 }
 
+                Spacer(modifier = Modifier.width(8.dp))
+
                 // Risk Badge
                 val (badgeColor, badgeText) = when (app.riskLevel) {
                     PrivacyRiskLevel.CRITICAL -> AppleRed to "Критический"
@@ -1584,9 +1755,10 @@ private fun AppRiskCardItem(
             // Threat Badges
             if (app.threatBadges.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(6.dp))
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     app.threatBadges.forEach { badge ->
                         val bColor = when {
@@ -1631,29 +1803,35 @@ private fun AppRiskCardItem(
                 ru.antispam.app.privacy.AppThreatActionType.MANAGE_PERMISSIONS -> "Отозвать разрешения"
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = onOpenAction,
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f)
+            val isLargeFont = LocalDensity.current.fontScale >= 1.25f
+            if (isLargeFont && onTrustApp != null) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = actionText,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = AppleBlue,
-                        maxLines = 1
-                    )
-                }
+                    Button(
+                        onClick = onOpenAction,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 44.dp)
+                    ) {
+                        Text(
+                            text = actionText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AppleBlue,
+                            textAlign = TextAlign.Center
+                        )
+                    }
 
-                if (onTrustApp != null) {
                     OutlinedButton(
                         onClick = onTrustApp,
-                        shape = RoundedCornerShape(10.dp)
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 42.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.CheckCircle,
@@ -1666,8 +1844,63 @@ private fun AppRiskCardItem(
                             text = "Доверять",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
+                            textAlign = TextAlign.Center
                         )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onOpenAction,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .defaultMinSize(minHeight = 40.dp)
+                    ) {
+                        Text(
+                            text = actionText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AppleBlue,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+
+                    if (onTrustApp != null) {
+                        OutlinedButton(
+                            onClick = onTrustApp,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .defaultMinSize(minHeight = 40.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                                tint = AppleMintGreen
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Доверять",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
@@ -1695,7 +1928,7 @@ private fun VaultCallItemRow(call: VaultCallRecordEntity) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column {
+        Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = call.callerName ?: call.formattedNumber,
                 fontSize = 15.sp,
@@ -1715,6 +1948,8 @@ private fun VaultCallItemRow(call: VaultCallRecordEntity) {
                 color = typeColor
             )
         }
+
+        Spacer(modifier = Modifier.width(8.dp))
 
         Box(
             modifier = Modifier
@@ -2109,6 +2344,7 @@ private fun AccessibilityAuditCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SuperAppAuditCard(
     profiles: List<PackagePrivacyProfile>,
@@ -2244,47 +2480,46 @@ private fun SuperAppAuditCard(
                     else -> AppleMintGreen
                 }
 
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(vertical = 6.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = profile.appName,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = profile.riskDescription,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                        lineHeight = 15.sp
+                    )
+                    if (profile.detectedCapabilities.isNotEmpty()) {
                         Text(
-                            text = profile.appName,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = profile.riskDescription,
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                            text = "Возможности: " + profile.detectedCapabilities.joinToString(" • "),
+                            fontSize = 10.sp,
+                            color = badgeColor,
                             lineHeight = 14.sp
                         )
-                        if (profile.detectedCapabilities.isNotEmpty()) {
-                            Text(
-                                text = "Возможности: " + profile.detectedCapabilities.joinToString(" • "),
-                                fontSize = 10.sp,
-                                color = badgeColor,
-                                lineHeight = 13.sp
-                            )
-                        }
                     }
 
-                    Spacer(modifier = Modifier.width(6.dp))
-
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         if (!profile.isDeepSleeping &&
                             !profile.isSystemApp &&
                             profile.category != SuperAppCategory.APP_STORE_OR_LAUNCHER
                         ) {
                             TextButton(
-                                onClick = onOpenDeepSleep
+                                onClick = onOpenDeepSleep,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) {
                                 Text(
                                     text = "В сон",
@@ -2295,7 +2530,8 @@ private fun SuperAppAuditCard(
                             }
                         }
                         TextButton(
-                            onClick = { onTrustApp(profile.packageName) }
+                            onClick = { onTrustApp(profile.packageName) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                         ) {
                             Text(
                                 text = "Доверять",
@@ -2306,13 +2542,13 @@ private fun SuperAppAuditCard(
                         }
                         IconButton(
                             onClick = { onOpenAppDetails(profile.packageName) },
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.size(36.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Security,
                                 contentDescription = "Инфо",
                                 tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
@@ -2491,35 +2727,48 @@ private fun VpnMaskingCard(
             )
             Spacer(modifier = Modifier.height(6.dp))
 
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                VpnClientFormat.values().forEach { format ->
-                    val isSelected = selectedFormat == format
-                    Box(
+                VpnClientFormat.entries.chunked(2).forEach { pair ->
+                    Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(
-                                if (isSelected) ApplePurple.copy(alpha = 0.2f)
-                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                            )
-                            .clickable { onSelectFormat(format) }
-                            .padding(vertical = 8.dp, horizontal = 4.dp),
-                        contentAlignment = Alignment.Center
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(
-                            text = when (format) {
-                                VpnClientFormat.V2RAYTUN -> "v2RayTun"
-                                VpnClientFormat.AMNEZIA_VPN -> "Amnezia"
-                                VpnClientFormat.V2RAYNG_NEKOBOX -> "v2ray / Neko"
-                                VpnClientFormat.RAW_PACKAGE_LIST -> "Список"
-                            },
-                            fontSize = 12.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                            color = if (isSelected) ApplePurple else MaterialTheme.colorScheme.onSurface
-                        )
+                        pair.forEach { format ->
+                            val isSelected = selectedFormat == format
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        if (isSelected) ApplePurple.copy(alpha = 0.2f)
+                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                    )
+                                    .clickable { onSelectFormat(format) }
+                                    .padding(vertical = 8.dp, horizontal = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = when (format) {
+                                        VpnClientFormat.V2RAYTUN -> "v2RayTun"
+                                        VpnClientFormat.AMNEZIA_VPN -> "Amnezia"
+                                        VpnClientFormat.V2RAYNG_NEKOBOX -> "v2ray / Neko"
+                                        VpnClientFormat.RAW_PACKAGE_LIST -> "Список"
+                                    },
+                                    fontSize = 12.sp,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (isSelected) ApplePurple else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -2644,7 +2893,7 @@ private fun VpnSetupGuideDialog(
             )
         },
         text = {
-            Column {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 if (copiedCount > 0) {
                     Text(
                         text = "✅ Список из $copiedCount целевых приложений скопирован в буфер обмена.",
@@ -3220,8 +3469,10 @@ private fun CallForwardingAuditCard(
                             text = "Переадресация вызовов",
                             fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
@@ -3329,8 +3580,10 @@ private fun CallForwardingAuditCard(
                     text = if (expanded) "Скрыть детальные проверки" else "Проверить отдельные переадресации (*#21#, *#004#)",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
-                    color = AppleBlue
+                    color = AppleBlue,
+                    modifier = Modifier.weight(1f)
                 )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = if (expanded) "▲" else "▼",
                     fontSize = 12.sp,
@@ -3430,6 +3683,7 @@ private fun ForwardingQueryRow(
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
             )
         }
+        Spacer(modifier = Modifier.width(8.dp))
         Button(
             onClick = onQuery,
             colors = ButtonDefaults.buttonColors(
@@ -3441,7 +3695,8 @@ private fun ForwardingQueryRow(
                 text = code,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
-                color = AppleBlue
+                color = AppleBlue,
+                maxLines = 1
             )
         }
     }
@@ -3501,8 +3756,10 @@ private fun CellularSecurityCard(
                             text = "Защита радиоэфира",
                             fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
@@ -3610,8 +3867,10 @@ private fun CellularSecurityCard(
                     text = if (expanded) "Скрыть инструкцию защиты от 2G" else "Как отключить 2G в Android (Инструкция)",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
-                    color = AppleBlue
+                    color = AppleBlue,
+                    modifier = Modifier.weight(1f)
                 )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = if (expanded) "▲" else "▼",
                     fontSize = 12.sp,

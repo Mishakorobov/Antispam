@@ -7,13 +7,13 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import androidx.core.app.NotificationCompat
-import ru.antispam.app.R
+import ru.antispam.app.util.PhoneNormalizer
 
 object PostCallNotificationHelper {
 
     private const val CHANNEL_ID = "post_call_channel"
     private const val CHANNEL_NAME = "Быстрый репорт звонков"
-    const val NOTIFICATION_ID_BASE = 2000
+    const val NOTIFICATION_ID_BASE = 3000
 
     fun showPostCallNotification(context: Context, phoneNumber: Long, durationSeconds: Int) {
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -76,7 +76,7 @@ object PostCallNotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val formattedPhone = formatPhone(phoneNumber)
+        val formattedPhone = PhoneNormalizer.formatRussian(phoneNumber)
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_call_mute)
@@ -94,13 +94,5 @@ object PostCallNotificationHelper {
             .addAction(0, "⭐️ В доверенные", whitelistPending)
 
         notificationManager.notify(notificationId, builder.build())
-    }
-
-    private fun formatPhone(num: Long): String {
-        val s = num.toString()
-        if (s.length == 11 && s.startsWith("7")) {
-            return "+7 (${s.substring(1, 4)}) ${s.substring(4, 7)}-${s.substring(7, 9)}-${s.substring(9)}"
-        }
-        return "+$num"
     }
 }

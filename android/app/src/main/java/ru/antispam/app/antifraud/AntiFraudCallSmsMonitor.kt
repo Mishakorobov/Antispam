@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -316,10 +317,25 @@ object AntiFraudCallSmsMonitor {
                 .build()
 
             val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val canUseFullScreen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                notificationManager?.canUseFullScreenIntent() != false
+            } else {
+                true
+            }
+            if (!canUseFullScreen) {
+                Log.w(TAG, "USE_FULL_SCREEN_INTENT permission is disabled on Android 14+; posting high-priority alert notification")
+            }
             notificationManager?.notify(NOTIFICATION_ID, notification)
 
-            // 3. Launch HUD Activity directly
-            context.startActivity(fullScreenIntent)
+            // 3. Direct HUD Activity launch is permitted on Android < 10 or with SYSTEM_ALERT_WINDOW;
+            // on Android 10+ background launches rely on setFullScreenIntent above.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(context)) {
+                try {
+                    context.startActivity(fullScreenIntent)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Direct HUD launch skipped/blocked: ${e.message}")
+                }
+            }
 
             // 4. Phase 13.2: Send interactive alert to connected smartwatches via WearableExtender
             ru.antispam.app.service.WearableAlertManager.sendWearableAlert(

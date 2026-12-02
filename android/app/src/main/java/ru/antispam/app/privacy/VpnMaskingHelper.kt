@@ -5,8 +5,20 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import ru.antispam.app.privacy.model.MaskingTargetApp
 import ru.antispam.app.privacy.model.RussianAppCategory
 import ru.antispam.app.privacy.model.RussianAppRegistry
@@ -94,12 +106,19 @@ object VpnMaskingHelper {
                 val requestedPerms = pkg.requestedPermissions?.toSet() ?: emptySet()
                 val hasQueryAll = SuperAppInspector.PERM_QUERY_ALL_PACKAGES in requestedPerms
 
-                val isRussianService = pkgName.startsWith("ru.") ||
-                        pkgName.startsWith("su.") ||
+                val isRussianDomain = (pkgName.startsWith("ru.") || pkgName.startsWith("su.")) && (
+                    pkgName.contains("bank") || pkgName.contains("pay") || pkgName.contains("nalog") ||
+                    pkgName.contains("gos") || pkgName.contains("mail") || pkgName.contains("taxi") ||
+                    pkgName.contains("market") || pkgName.contains("cloud") || pkgName.contains("music") ||
+                    pkgName.contains("kino") || pkgName.contains("vk") || pkgName.contains("oneme") ||
+                    pkgName.contains("mts") || pkgName.contains("megafon") || pkgName.contains("beeline") ||
+                    pkgName.contains("tele2") || pkgName.contains("rostelecom") || pkgName.contains("yota")
+                )
+                val isRussianService = pkg.packageName in RussianAppRegistry.ALL_PACKAGE_NAMES ||
+                        isRussianDomain ||
                         pkgName.contains("gosuslugi") ||
                         pkgName.contains("goskey") ||
                         pkgName.contains(".yandex.") ||
-                        pkgName.contains("yandex") ||
                         pkgName.contains("sber") ||
                         pkgName.contains("tcsbank") ||
                         pkgName.contains("tinkoff") ||
@@ -202,23 +221,24 @@ object VpnMaskingHelper {
             }
 
             VpnClientFormat.V2RAYNG_NEKOBOX -> {
-                val formattedApps = sortedPackages.joinToString(separator = ",\n        ") { "\"$it\"" }
-                """
-{
-  "routing": {
-    "domainStrategy": "IPIfNonMatch",
-    "rules": [
-      {
-        "type": "field",
-        "outboundTag": "direct",
-        "app": [
-        $formattedApps
-        ]
-      }
-    ]
-  }
-}
-                """.trimIndent()
+                val jsonPayload = buildJsonObject {
+                    putJsonObject("routing") {
+                        put("domainStrategy", "IPIfNonMatch")
+                        putJsonArray("rules") {
+                            addJsonObject {
+                                put("type", "field")
+                                put("outboundTag", "direct")
+                                putJsonArray("app") {
+                                    sortedPackages.forEach { add(it) }
+                                }
+                            }
+                        }
+                    }
+                }
+                val formatter = Json {
+                    prettyPrint = true
+                }
+                formatter.encodeToString(jsonPayload)
             }
 
             VpnClientFormat.RAW_PACKAGE_LIST -> {
@@ -241,12 +261,61 @@ object VpnMaskingHelper {
         }
 
         val config = generateSplitTunnelConfig(packages, format)
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        val clip = ClipData.newPlainText("VPN Split Tunnel Rules", config)
-        clipboard?.setPrimaryClip(clip)
-        setVpnRoutingConfigured(context, true)
+        val mainLooper = try { Looper.getMainLooper() } catch (_: Throwable) { null }
+        val writeClipboard: () -> Boolean = {
+            try {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (clipboard != null) {
+                    val clip = ClipData.newPlainText("VPN Split Tunnel Rules", config)
+                    clipboard.setPrimaryClip(clip)
+                    setVpnRoutingConfigured(context, true)
+                    true
+                } else {
+                    false
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to write split tunnel config to clipboard: ${e.message}")
+                false
+            }
+        }
 
-        return packages.size
+        if (mainLooper != null && Looper.myLooper() != mainLooper) {
+            Handler(mainLooper).post { writeClipboard() }
+            return packages.size
+        }
+
+        return if (writeClipboard()) packages.size else 0
+    }
+
+    /**
+     * Thread-safe suspend variant: scans packages on Dispatchers.IO and writes clipboard on Dispatchers.Main.
+     */
+    suspend fun copyConfigToClipboardAsync(context: Context, format: VpnClientFormat): Int {
+        val packages = withContext(Dispatchers.IO) {
+            val installed = getInstalledTargetApps(context)
+            if (installed.isNotEmpty()) {
+                installed.map { it.packageName }
+            } else {
+                RussianAppRegistry.ALL_PACKAGE_NAMES.toList()
+            }
+        }
+        val config = generateSplitTunnelConfig(packages, format)
+        return withContext(Dispatchers.Main) {
+            try {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (clipboard != null) {
+                    val clip = ClipData.newPlainText("VPN Split Tunnel Rules", config)
+                    clipboard.setPrimaryClip(clip)
+                    setVpnRoutingConfigured(context, true)
+                    packages.size
+                } else {
+                    0
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to write split tunnel config to clipboard: ${e.message}")
+                0
+            }
+        }
     }
 
     /**
@@ -334,6 +403,7 @@ object VpnMaskingHelper {
                 Intent("android.net.VpnService"),
                 PackageManager.GET_META_DATA
             )
+            var fallbackRaw: Pair<VpnClientFormat, String>? = null
             for (resolveInfo in vpnServices) {
                 val serviceInfo = resolveInfo.serviceInfo ?: continue
                 val pkgName = serviceInfo.packageName.lowercase()
@@ -344,8 +414,11 @@ object VpnMaskingHelper {
                     pkgName.contains("v2rayng") || pkgName.contains("nekobox") || pkgName.contains("hiddify") ||
                             pkgName.contains("singbox") || pkgName.contains("happ") ->
                         return Pair(VpnClientFormat.V2RAYNG_NEKOBOX, label)
-                    else -> return Pair(VpnClientFormat.RAW_PACKAGE_LIST, label)
+                    fallbackRaw == null -> fallbackRaw = Pair(VpnClientFormat.RAW_PACKAGE_LIST, label)
                 }
+            }
+            if (fallbackRaw != null) {
+                return fallbackRaw
             }
         } catch (e: Exception) {
             Log.w(TAG, "Dynamic VPN service discovery error: ${e.message}")
@@ -372,16 +445,29 @@ object VpnMaskingHelper {
      * Launches the installed VPN client directly if present.
      */
     fun launchVpnClient(context: Context, format: VpnClientFormat): Boolean {
-        val pkg = format.appPackage ?: return false
-        val pm = context.packageManager
-        val launchIntent = pm.getLaunchIntentForPackage(pkg) ?: return false
-        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return try {
-            context.startActivity(launchIntent)
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to launch $pkg: ${e.message}")
-            false
+        val candidatePackages = when (format) {
+            VpnClientFormat.V2RAYTUN -> listOf("com.v2raytun.android")
+            VpnClientFormat.AMNEZIA_VPN -> listOf("org.amnezia.vpn")
+            VpnClientFormat.V2RAYNG_NEKOBOX -> listOf(
+                "com.v2ray.ang",
+                "moe.nb4a",
+                "io.github.hiddify.client",
+                "io.nekohasekai.sfa"
+            )
+            VpnClientFormat.RAW_PACKAGE_LIST -> emptyList()
         }
+        val pm = context.packageManager
+        for (pkg in candidatePackages) {
+            val launchIntent = pm.getLaunchIntentForPackage(pkg) ?: continue
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return try {
+                context.startActivity(launchIntent)
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to launch $pkg: ${e.message}")
+                false
+            }
+        }
+        return false
     }
 }

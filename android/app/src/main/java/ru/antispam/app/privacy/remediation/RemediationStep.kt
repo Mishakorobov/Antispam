@@ -1,8 +1,6 @@
 package ru.antispam.app.privacy.remediation
 
-import android.content.Context
 import android.content.Intent
-import ru.antispam.app.privacy.model.SecurityIssue
 import ru.antispam.app.privacy.model.SecurityIssueSeverity
 import ru.antispam.app.privacy.model.SecurityIssueType
 
@@ -48,7 +46,51 @@ data class RemediationStep(
     val intent: Intent? = null,
     val canBeWhitelisted: Boolean = false,
     val isCompleted: Boolean = false
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is RemediationStep) return false
+        return id == other.id &&
+            issueType == other.issueType &&
+            actionType == other.actionType &&
+            title == other.title &&
+            description == other.description &&
+            instruction == other.instruction &&
+            actionLabel == other.actionLabel &&
+            severity == other.severity &&
+            scoreImpact == other.scoreImpact &&
+            isAutoFixable == other.isAutoFixable &&
+            targetPackage == other.targetPackage &&
+            targetAppName == other.targetAppName &&
+            intent?.action == other.intent?.action &&
+            intent?.dataString == other.intent?.dataString &&
+            canBeWhitelisted == other.canBeWhitelisted &&
+            isCompleted == other.isCompleted
+    }
+
+    override fun hashCode(): Int {
+        var result = id.hashCode()
+        result = 31 * result + issueType.hashCode()
+        result = 31 * result + actionType.hashCode()
+        result = 31 * result + title.hashCode()
+        result = 31 * result + (targetPackage?.hashCode() ?: 0)
+        result = 31 * result + (intent?.action?.hashCode() ?: 0)
+        result = 31 * result + (intent?.dataString?.hashCode() ?: 0)
+        result = 31 * result + isCompleted.hashCode()
+        return result
+    }
+}
+
+/**
+ * Execution summary for automated Tier-1 remediation steps.
+ */
+data class BatchAutoFixResult(
+    val total: Int,
+    val succeeded: Int,
+    val failed: Int
+) {
+    val allSucceeded: Boolean get() = failed == 0
+}
 
 /**
  * High-level plan containing separated automatic in-app tasks and guided user steps.

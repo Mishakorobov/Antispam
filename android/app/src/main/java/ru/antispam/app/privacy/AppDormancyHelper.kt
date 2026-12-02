@@ -30,10 +30,20 @@ object AppDormancyHelper {
     // Official PackageManager constant: COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED = 4
     const val COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED = 4
 
+    @Volatile
+    private var usageStatsSupported: Boolean? = null
+
     /**
      * Checks if the package is currently in deep sleep, stopped, or disabled.
+     * Set [allowBackgroundRestrictedAsDormant] to false for privileged OS services
+     * (AccessibilityService / NotificationListenerService) which can still be bound by the system
+     * even when background execution is restricted.
      */
-    fun isAppInDeepSleep(context: Context, packageName: String): Boolean {
+    fun isAppInDeepSleep(
+        context: Context,
+        packageName: String,
+        allowBackgroundRestrictedAsDormant: Boolean = true
+    ): Boolean {
         if (packageName.isBlank()) return false
         val pm = context.packageManager
 
@@ -84,24 +94,28 @@ object AppDormancyHelper {
             }
 
             // 4. Check App Standby Bucket via reflection if available (RESTRICTED or NEVER)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && usageStatsSupported != false) {
                 try {
                     val usm = context.getSystemService(Context.USAGE_STATS_SERVICE)
                     if (usm != null) {
                         val getBucketMethod = usm.javaClass.getMethod("getAppStandbyBucket", String::class.java)
                         val bucket = getBucketMethod.invoke(usm, packageName) as? Int ?: 0
+                        usageStatsSupported = true
                         if (bucket == UsageStatsManager.STANDBY_BUCKET_RESTRICTED || bucket >= 50 /* NEVER */) {
                             Log.d(TAG, "App $packageName is in Standby Bucket Restricted/Never ($bucket)")
                             return true
                         }
                     }
-                } catch (_: Throwable) {
-                    // Hidden API or requires PACKAGE_USAGE_STATS; silently ignore if not accessible
+                } catch (t: Throwable) {
+                    val cause = (t as? java.lang.reflect.InvocationTargetException)?.cause ?: t
+                    if (cause is SecurityException) {
+                        usageStatsSupported = false
+                    }
                 }
             }
 
-            // 5. Check AppOps background run restriction
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            // 5. Check AppOps background run restriction (unsafeCheckOpNoThrow added in API 29)
+            if (allowBackgroundRestrictedAsDormant && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
                     val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
                     if (appOps != null) {

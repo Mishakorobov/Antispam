@@ -63,20 +63,14 @@ object AdIdManager {
      * Builds list of candidate Intents in priority order to open Advertising ID settings.
      */
     fun getCandidateIntents(): List<Intent> {
-        val list = listOf(
+        return listOf(
             Intent(ACTION_GMS_ADS_PRIVACY),
             Intent(ACTION_GMS_PRIVACY),
             Intent(ACTION_ANDROID_PRIVACY),
             Intent(ACTION_HMS_ADS_PRIVACY),
             Intent(Settings.ACTION_PRIVACY_SETTINGS),
             Intent(Settings.ACTION_SETTINGS)
-        )
-        for (intent in list) {
-            try {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            } catch (_: Exception) {}
-        }
-        return list
+        ).onEach { it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
     }
 
     /**

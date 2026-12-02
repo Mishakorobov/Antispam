@@ -181,29 +181,24 @@ def set_whitelist_group_status(group_key: str, enable: bool, session: Session) -
     return updated
 
 def get_whitelist_groups_summary(session: Session) -> list[dict]:
-    """Get list of whitelist groups with status and number of ranges."""
-    groups = (
-        session.query(
-            ServerWhitelist.group_key,
-            ServerWhitelist.category,
-            ServerWhitelist.is_enabled,
-        )
-        .distinct()
+    """Get list of whitelist groups with status and number of ranges using a single query."""
+    all_rows = (
+        session.query(ServerWhitelist)
+        .order_by(ServerWhitelist.group_key.asc(), ServerWhitelist.range_start.asc())
         .all()
     )
+    grouped: dict[str, list[ServerWhitelist]] = {}
+    for row in all_rows:
+        grouped.setdefault(row.group_key, []).append(row)
 
     result = []
-    for g in groups:
-        ranges = (
-            session.query(ServerWhitelist)
-            .filter(ServerWhitelist.group_key == g.group_key)
-            .all()
-        )
-        names = list({r.organization_name for r in ranges})
+    for group_key, ranges in grouped.items():
+        first = ranges[0]
+        names = list(dict.fromkeys(r.organization_name for r in ranges))
         result.append({
-            "group_key": g.group_key,
-            "category": g.category,
-            "is_enabled": g.is_enabled,
+            "group_key": group_key,
+            "category": first.category,
+            "is_enabled": any(r.is_enabled for r in ranges),
             "range_count": len(ranges),
             "description": "; ".join(names),
             "ranges": [{"start": r.range_start, "end": r.range_end, "name": r.organization_name} for r in ranges],

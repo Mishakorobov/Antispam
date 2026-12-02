@@ -1,6 +1,9 @@
 package ru.antispam.app.ui.settings
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -9,9 +12,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,8 +25,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -39,6 +47,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
@@ -48,9 +57,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,11 +68,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import ru.antispam.app.ui.onboarding.ZeroTelemetryManifestScreen
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -86,17 +99,57 @@ fun SettingsScreen(
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
 
-    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-    var showNoSecurityDialog by remember { mutableStateOf(false) }
+    var pendingActionKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var showNoSecurityDialog by rememberSaveable { mutableStateOf(false) }
+
+    val executePendingAction: (String) -> Unit = { key ->
+        when {
+            key == "FAMILY_LOCK_OFF" -> viewModel.toggleFamilyLock(false)
+            key == "SURVEYS_OFF" -> viewModel.setSetting("block_surveys", false)
+            key == "FINANCIAL_OFF" -> viewModel.setSetting("block_financial", false)
+            key == "SILENT_OFF" -> viewModel.setSetting("block_silent", false)
+            key == "HIDDEN_OFF" -> viewModel.setSetting("block_hidden_numbers", false)
+            key == "POST_CALL_OFF" -> viewModel.setSetting("post_call_enabled", false)
+            key == "STATUS_NOTIF_OFF" -> viewModel.toggleStatusNotification(false)
+            key.startsWith("APPLY_PRESET:") -> {
+                val presetName = key.removePrefix("APPLY_PRESET:")
+                val preset = ProtectionPreset.fromString(presetName)
+                viewModel.applyProtectionPreset(preset)
+                Toast.makeText(
+                    context,
+                    "Профиль «${preset.title}» применён",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    LaunchedEffect(state.pendingExportIntent) {
+        val shareIntent = state.pendingExportIntent ?: return@LaunchedEffect
+        viewModel.consumePendingExportIntent()
+        try {
+            context.startActivity(shareIntent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, "Не найдено приложение для передачи файла", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+            Toast.makeText(context, "Не удалось открыть меню отправки", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(state.shareErrorMessage) {
+        val err = state.shareErrorMessage ?: return@LaunchedEffect
+        Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+        viewModel.clearShareError()
+    }
 
     val authLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            pendingAction?.invoke()
-            pendingAction = null
+        val actionKey = pendingActionKey
+        pendingActionKey = null
+        if (result.resultCode == Activity.RESULT_OK && actionKey != null) {
+            executePendingAction(actionKey)
         } else {
-            pendingAction = null
             Toast.makeText(context, "Подтверждение отклонено: настройки защищены", Toast.LENGTH_SHORT).show()
         }
     }
@@ -107,9 +160,9 @@ fun SettingsScreen(
         uri?.let { viewModel.importDatabaseFromUri(it) }
     }
 
-    val requestAuthAction: (String, () -> Unit) -> Unit = { title, action ->
-        if (!state.isDeviceSecure) {
-            pendingAction = action
+    val requestAuthAction: (String, String) -> Unit = { title, actionKey ->
+        if (!FamilyLockManager.isDeviceSecure(context)) {
+            pendingActionKey = null
             showNoSecurityDialog = true
         } else {
             val intent = FamilyLockManager.createConfirmDeviceCredentialIntent(
@@ -118,10 +171,10 @@ fun SettingsScreen(
                 description = "Для изменения настроек защиты подтвердите личность PIN-кодом или отпечатком пальца"
             )
             if (intent != null) {
-                pendingAction = action
+                pendingActionKey = actionKey
                 authLauncher.launch(intent)
             } else {
-                pendingAction = action
+                pendingActionKey = null
                 showNoSecurityDialog = true
             }
         }
@@ -130,34 +183,40 @@ fun SettingsScreen(
     if (showNoSecurityDialog) {
         AlertDialog(
             onDismissRequest = {
-                pendingAction = null
+                pendingActionKey = null
                 showNoSecurityDialog = false
             },
             title = {
-                Text(text = "Семейный замок", fontWeight = FontWeight.Bold)
+                Text(text = "Требуется блокировка экрана", fontWeight = FontWeight.Bold)
             },
             text = {
-                Text(text = "На этом устройстве не установлена системная блокировка экрана (PIN/отпечаток). Рекомендуется включить её в настройках Android для полной защиты от случайного отключения фильтрации.\n\nПодтвердить изменение настроек?")
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(text = "На этом устройстве не установлен PIN-код, пароль или биометрия. Для работы «Семейного замка» и изменения защищённых настроек включите системную блокировку экрана в настройках Android.")
+                }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        pendingAction?.invoke()
-                        pendingAction = null
+                        pendingActionKey = null
                         showNoSecurityDialog = false
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+                        } catch (_: Exception) {
+                            Toast.makeText(context, "Откройте Настройки → Безопасность", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 ) {
-                    Text("Разрешить", color = AppleBlue, fontWeight = FontWeight.Bold)
+                    Text("Настройки безопасности", color = AppleBlue, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(
                     onClick = {
-                        pendingAction = null
+                        pendingActionKey = null
                         showNoSecurityDialog = false
                     }
                 ) {
-                    Text("Отмена", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                    Text("Закрыть", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 }
             }
         )
@@ -231,18 +290,10 @@ fun SettingsScreen(
                             isSelected = state.activePreset == preset,
                             onSelect = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                val applyPresetAction = {
-                                    viewModel.applyProtectionPreset(preset)
-                                    Toast.makeText(
-                                        context,
-                                        "Профиль «${preset.title}» применён",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
                                 if (state.isFamilyLockEnabled) {
-                                    requestAuthAction("Смена профиля защиты", applyPresetAction)
+                                    requestAuthAction("Смена профиля защиты", "APPLY_PRESET:${preset.name}")
                                 } else {
-                                    applyPresetAction()
+                                    executePendingAction("APPLY_PRESET:${preset.name}")
                                 }
                             }
                         )
@@ -314,11 +365,13 @@ fun SettingsScreen(
                             onCheckedChange = { willEnable ->
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 if (willEnable) {
-                                    viewModel.toggleFamilyLock(true)
-                                } else {
-                                    requestAuthAction("Отключение Семейного замка") {
-                                        viewModel.toggleFamilyLock(false)
+                                    if (!FamilyLockManager.isDeviceSecure(context)) {
+                                        showNoSecurityDialog = true
+                                    } else {
+                                        viewModel.toggleFamilyLock(true)
                                     }
+                                } else {
+                                    requestAuthAction("Отключение Семейного замка", "FAMILY_LOCK_OFF")
                                 }
                             },
                             colors = SwitchDefaults.colors(
@@ -341,9 +394,7 @@ fun SettingsScreen(
                         onCheckedChange = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (state.isFamilyLockEnabled && !it) {
-                                requestAuthAction("Отключение фильтра соцопросов") {
-                                    viewModel.setSetting("block_surveys", false)
-                                }
+                                requestAuthAction("Отключение фильтра соцопросов", "SURVEYS_OFF")
                             } else {
                                 viewModel.setSetting("block_surveys", it)
                             }
@@ -357,9 +408,7 @@ fun SettingsScreen(
                         onCheckedChange = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (state.isFamilyLockEnabled && !it) {
-                                requestAuthAction("Отключение финансового фильтра") {
-                                    viewModel.setSetting("block_financial", false)
-                                }
+                                requestAuthAction("Отключение финансового фильтра", "FINANCIAL_OFF")
                             } else {
                                 viewModel.setSetting("block_financial", it)
                             }
@@ -373,9 +422,7 @@ fun SettingsScreen(
                         onCheckedChange = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (state.isFamilyLockEnabled && !it) {
-                                requestAuthAction("Отключение фильтра немых звонков") {
-                                    viewModel.setSetting("block_silent", false)
-                                }
+                                requestAuthAction("Отключение фильтра немых звонков", "SILENT_OFF")
                             } else {
                                 viewModel.setSetting("block_silent", it)
                             }
@@ -389,9 +436,7 @@ fun SettingsScreen(
                         onCheckedChange = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (state.isFamilyLockEnabled && !it) {
-                                requestAuthAction("Отключение фильтра скрытых номеров") {
-                                    viewModel.setSetting("block_hidden_numbers", false)
-                                }
+                                requestAuthAction("Отключение фильтра скрытых номеров", "HIDDEN_OFF")
                             } else {
                                 viewModel.setSetting("block_hidden_numbers", it)
                             }
@@ -406,11 +451,15 @@ fun SettingsScreen(
                 AppleGroupedCard {
                     SettingsSwitchRow(
                         title = "Уведомление после короткого вызова",
-                        subtitle = "Показывать быстрые кнопки репорта в шторке после разговоров < 30 сек",
+                        subtitle = "Показывать быстрые кнопки репорта в шторке после разговоров < ${state.postCallThresholdSeconds} сек",
                         checked = state.postCallEnabled,
                         onCheckedChange = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.setSetting("post_call_enabled", it)
+                            if (state.isFamilyLockEnabled && !it) {
+                                requestAuthAction("Отключение Post-Call уведомлений", "POST_CALL_OFF")
+                            } else {
+                                viewModel.setSetting("post_call_enabled", it)
+                            }
                         }
                     )
                     AppleHairlineDivider()
@@ -429,17 +478,19 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Вызовы длительностью до 29 секунд",
+                                text = "Вызовы длительностью до ${(state.postCallThresholdSeconds - 1).coerceAtLeast(1)} секунд",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
                             )
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "< 30 сек",
+                            text = "< ${state.postCallThresholdSeconds} сек",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
-                            color = AppleBlue
+                            color = AppleBlue,
+                            maxLines = 1
                         )
                     }
                 }
@@ -453,18 +504,22 @@ fun SettingsScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = "Локальная версия базы",
                             style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "v${state.currentDatabaseVersion}",
                             style = MaterialTheme.typography.bodyLarge,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                            maxLines = 1
                         )
                     }
                     AppleHairlineDivider()
@@ -545,7 +600,11 @@ fun SettingsScreen(
                             checked = state.showStatusNotification,
                             onCheckedChange = { checked ->
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                viewModel.toggleStatusNotification(checked)
+                                if (state.isFamilyLockEnabled && !checked) {
+                                    requestAuthAction("Скрытие статуса защиты", "STATUS_NOTIF_OFF")
+                                } else {
+                                    viewModel.toggleStatusNotification(checked)
+                                }
                             },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = Color.White,
@@ -563,7 +622,9 @@ fun SettingsScreen(
                         enabled = !state.isSyncing,
                         colors = ButtonDefaults.buttonColors(containerColor = AppleBlue),
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().height(44.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 46.dp)
                     ) {
                         if (state.isSyncing) {
                             CircularProgressIndicator(
@@ -572,11 +633,11 @@ fun SettingsScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Синхронизация...", color = Color.White)
+                            Text("Синхронизация...", color = Color.White, textAlign = TextAlign.Center)
                         } else {
                             Icon(Icons.Rounded.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Обновить базу сейчас", color = Color.White, fontWeight = FontWeight.SemiBold)
+                            Text("Обновить базу сейчас", color = Color.White, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
                         }
                     }
 
@@ -601,7 +662,7 @@ fun SettingsScreen(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(bannerBg)
-                                .padding(12.dp)
+                                .padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp)
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically
@@ -613,48 +674,54 @@ fun SettingsScreen(
                                     color = bannerColor,
                                     modifier = Modifier.weight(1f)
                                 )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Dismiss",
-                                    tint = bannerColor,
-                                    modifier = Modifier
-                                        .size(18.dp)
-                                        .clickable { viewModel.clearP2pMessage() }
-                                )
+                                IconButton(
+                                    onClick = { viewModel.clearP2pMessage() },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Dismiss",
+                                        tint = bannerColor,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
                         }
                         Spacer(modifier = Modifier.height(10.dp))
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                val shareIntent = viewModel.prepareOfflineShareIntent()
-                                if (shareIntent != null) {
-                                    context.startActivity(shareIntent)
-                                } else {
-                                    Toast.makeText(
-                                        context,
-                                        "Файл базы еще не сформирован. Нажмите «Обновить базу сейчас» для первоначальной загрузки.",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
+                                viewModel.requestOfflineShareExport()
                             },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MaterialTheme.colorScheme.surfaceVariant,
                                 contentColor = MaterialTheme.colorScheme.onSurface
                             ),
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f).height(42.dp)
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .defaultMinSize(minHeight = 44.dp)
                         ) {
                             Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Поделиться", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Поделиться",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center
+                            )
                         }
 
                         Button(
@@ -667,11 +734,22 @@ fun SettingsScreen(
                                 contentColor = MaterialTheme.colorScheme.onSurface
                             ),
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f).height(42.dp)
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .defaultMinSize(minHeight = 44.dp)
                         ) {
                             Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Импорт файла", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Импорт файла",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center
+                            )
                         }
                     }
                     Spacer(modifier = Modifier.height(6.dp))
@@ -884,9 +962,12 @@ private fun PresetModulesSummary(
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
         )
 
-        modules.chunked(2).forEach { pair ->
+        val columnCount = if (LocalDensity.current.fontScale >= 1.3f) 1 else 2
+        modules.chunked(columnCount).forEach { pair ->
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 pair.forEach { mod ->
@@ -895,10 +976,12 @@ private fun PresetModulesSummary(
                         enabled = mod.enabled,
                         needsAccess = mod.needsAccess,
                         onClick = if (mod.needsAccess) mod.onActionClick else null,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
                     )
                 }
-                if (pair.size == 1) {
+                if (columnCount == 2 && pair.size == 1) {
                     Spacer(modifier = Modifier.weight(1f))
                 }
             }
@@ -945,6 +1028,8 @@ private fun PresetModuleChip(
             fontWeight = if (enabled) FontWeight.SemiBold else FontWeight.Normal,
             fontSize = 11.5.sp,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 0.9f else 0.55f),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
         Spacer(modifier = Modifier.width(6.dp))
@@ -953,7 +1038,9 @@ private fun PresetModuleChip(
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.ExtraBold,
             fontSize = 10.sp,
-            color = contentColor
+            color = contentColor,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

@@ -15,6 +15,7 @@ import ru.antispam.app.data.remote.AntiSpamApiService
 import ru.antispam.app.data.remote.NetworkModule
 import ru.antispam.app.data.remote.dto.BatchReportItemDto
 import ru.antispam.app.data.remote.dto.BatchReportRequestDto
+import ru.antispam.app.security.AntiTamperHelper
 import ru.antispam.app.security.AspbCryptoVerifier
 import ru.antispam.app.security.DynamicConfig
 import ru.antispam.app.security.DynamicConfigManager
@@ -73,6 +74,8 @@ class SyncRepository(
         const val KEY_LAST_SYNC_SOURCE = "last_sync_source"
         const val KEY_PREFERRED_CDN_MIRROR = "preferred_cdn_mirror"
         const val KEY_LAST_USED_CDN_MIRROR = "last_used_cdn_mirror"
+        private const val MAX_DYNAMIC_CONFIG_BYTES = 1_048_576L
+        private const val MAX_ASPB_RECORDS = 2_000_000L
 
         private val dynamicConfigJsonParser = Json { ignoreUnknownKeys = true }
 
@@ -144,10 +147,13 @@ class SyncRepository(
             var dynamicConfig: DynamicConfig? = null
             var dynamicConfigRawJson: String? = null
             if (dynamicConfigLen > 0L) {
-                if (buffer.remaining() < dynamicConfigLen.toInt()) {
-                    throw IllegalArgumentException("Payload too short for dynamic config JSON: ${buffer.remaining()} < $dynamicConfigLen")
+                if (dynamicConfigLen > MAX_DYNAMIC_CONFIG_BYTES || buffer.remaining().toLong() < dynamicConfigLen) {
+                    throw IllegalArgumentException(
+                        "Invalid or truncated dynamic config length: $dynamicConfigLen (remaining=${buffer.remaining()})"
+                    )
                 }
-                val jsonBytes = ByteArray(dynamicConfigLen.toInt())
+                val configBytesLen = dynamicConfigLen.toInt()
+                val jsonBytes = ByteArray(configBytesLen)
                 buffer.get(jsonBytes)
                 dynamicConfigRawJson = String(jsonBytes, Charsets.UTF_8)
                 try {
@@ -158,13 +164,22 @@ class SyncRepository(
             }
 
             // 2. Added chunk
+            if (buffer.remaining() < 4) {
+                throw IllegalArgumentException("Payload truncated before added_count")
+            }
             val addedCount = buffer.int.toLong() and 0xFFFFFFFFL
-            val addedList = ArrayList<BlockedPoolEntity>(addedCount.toInt().coerceAtMost(100_000))
-            for (i in 0 until addedCount) {
+            if (addedCount > MAX_ASPB_RECORDS || buffer.remaining().toLong() < addedCount * 21L) {
+                throw IllegalArgumentException(
+                    "Invalid added_count=$addedCount for remaining=${buffer.remaining()} bytes"
+                )
+            }
+            val addedCountInt = addedCount.toInt()
+            val addedList = ArrayList<BlockedPoolEntity>(addedCountInt.coerceAtMost(100_000))
+            for (i in 0 until addedCountInt) {
                 val rStart = buffer.long
                 val rEnd = buffer.long
                 val catByte = buffer.get()
-                val ver = buffer.int
+                buffer.int // version
                 addedList.add(
                     BlockedPoolEntity(
                         rangeStart = rStart,
@@ -177,12 +192,21 @@ class SyncRepository(
             }
 
             // 3. Removed chunk
+            if (buffer.remaining() < 4) {
+                throw IllegalArgumentException("Payload truncated before removed_count")
+            }
             val removedCount = buffer.int.toLong() and 0xFFFFFFFFL
-            val removedList = ArrayList<Pair<Long, Long>>(removedCount.toInt().coerceAtMost(100_000))
-            for (i in 0 until removedCount) {
+            if (removedCount > MAX_ASPB_RECORDS || buffer.remaining().toLong() < removedCount * 20L) {
+                throw IllegalArgumentException(
+                    "Invalid removed_count=$removedCount for remaining=${buffer.remaining()} bytes"
+                )
+            }
+            val removedCountInt = removedCount.toInt()
+            val removedList = ArrayList<Pair<Long, Long>>(removedCountInt.coerceAtMost(100_000))
+            for (i in 0 until removedCountInt) {
                 val rStart = buffer.long
                 val rEnd = buffer.long
-                val ver = buffer.int
+                buffer.int // version
                 removedList.add(Pair(rStart, rEnd))
             }
 
@@ -291,7 +315,11 @@ class SyncRepository(
                     updatedAt = now
                 )
             }
-            db.blockedPoolDao().insertAll(entities)
+            if (delta.fullSyncRequired) {
+                db.blockedPoolDao().insertAll(entities)
+            } else {
+                db.blockedPoolDao().insertWithAbsorption(entities)
+            }
 
             db.syncMetadataDao().setValueLong(KEY_LAST_DELTA_VERSION, delta.currentVersion)
             db.syncMetadataDao().setValueLong(KEY_LAST_SYNC_TIMESTAMP, now)
@@ -329,18 +357,34 @@ class SyncRepository(
         for (url in mirrors) {
             try {
                 Log.d(TAG, "Attempting CDN fallback fetch from: $url")
-                val request = Request.Builder()
+                val etagKey = "cdn_etag_${url.hashCode()}"
+                val storedEtag = if (db.blockedPoolDao().getCount() > 0) {
+                    db.syncMetadataDao().getValueStr(etagKey)
+                } else {
+                    null
+                }
+                val requestBuilder = Request.Builder()
                     .url(url)
                     .header("User-Agent", "AntiSpam-Android-Client")
-                    .build()
+                if (!storedEtag.isNullOrBlank()) {
+                    requestBuilder.header("If-None-Match", storedEtag)
+                }
+                val request = requestBuilder.build()
 
                 httpClient.newCall(request).execute().use { response ->
+                    if (response.code == 304) {
+                        val now = System.currentTimeMillis()
+                        Log.i(TAG, "CDN mirror $url returned HTTP 304 Not Modified.")
+                        db.syncMetadataDao().setValueLong(KEY_LAST_SYNC_TIMESTAMP, now)
+                        return SyncResult.NotModified
+                    }
                     if (!response.isSuccessful) {
                         throw IOException("CDN mirror $url returned HTTP ${response.code}")
                     }
 
                     val bodyBytes = response.body?.bytes()
                         ?: throw IOException("Empty body received from CDN mirror $url")
+                    val responseEtag = response.header("ETag")
 
                     val lastVersion = db.syncMetadataDao().getValueLong(KEY_LAST_DELTA_VERSION) ?: 0L
 
@@ -367,14 +411,24 @@ class SyncRepository(
                     }
 
                     db.withTransaction {
-                        db.blockedPoolDao().clearAll()
-                        db.blockedPoolDao().insertAll(parsed.added)
+                        if (parsed.isFullSync) {
+                            db.blockedPoolDao().clearAll()
+                            db.blockedPoolDao().insertAll(parsed.added)
+                        } else {
+                            for (rem in parsed.removed) {
+                                db.blockedPoolDao().deleteRange(rem.first, rem.second)
+                            }
+                            db.blockedPoolDao().insertWithAbsorption(parsed.added)
+                        }
 
                         db.syncMetadataDao().setValueLong(KEY_LAST_DELTA_VERSION, parsed.currentVersion)
                         db.syncMetadataDao().setValueLong(KEY_LAST_SYNC_TIMESTAMP, now)
                         db.syncMetadataDao().setValueStr(KEY_LAST_SYNC_SOURCE, SyncSource.CDN_FALLBACK.name)
                         db.syncMetadataDao().setValueStr(KEY_PREFERRED_CDN_MIRROR, url)
                         db.syncMetadataDao().setValueStr(KEY_LAST_USED_CDN_MIRROR, url)
+                        if (!responseEtag.isNullOrBlank()) {
+                            db.syncMetadataDao().setValueStr(etagKey, responseEtag)
+                        }
                     }
 
                     // Phase 13.3: Cache verified snapshot for offline P2P sharing
@@ -409,6 +463,10 @@ class SyncRepository(
     }
 
     suspend fun flushPendingReports(deviceHash: String) {
+        if (context != null && AntiTamperHelper.isHardBlocked(context)) {
+            Log.e(TAG, "Blocked flushing pending reports: application signature tampered.")
+            return
+        }
         val pending = db.pendingReportDao().getPending(limit = 50)
         if (pending.isEmpty()) return
 
@@ -450,6 +508,10 @@ class SyncRepository(
         category: String = "SPAM",
         callDurationSeconds: Int? = null
     ): Boolean = withContext(Dispatchers.IO) {
+        if (context != null && AntiTamperHelper.isHardBlocked(context)) {
+            Log.e(TAG, "Blocked report submission: application signature tampered.")
+            return@withContext false
+        }
         try {
             if (NetworkModule.isServerlessMode) {
                 val powSolution = ru.antispam.app.data.remote.PowGenerator.solve(

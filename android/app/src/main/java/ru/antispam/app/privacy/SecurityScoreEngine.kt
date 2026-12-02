@@ -146,6 +146,7 @@ object SecurityScoreEngine {
         // Deductions for Active High-Risk Threats
         if (input.hasCriticalAccessibility) {
             score -= PENALTY_ACCESSIBILITY
+            breakdown["Спецвозможности"] = -PENALTY_ACCESSIBILITY
             issues.add(
                 SecurityIssue(
                     id = "critical_accessibility",
@@ -161,6 +162,7 @@ object SecurityScoreEngine {
 
         if (input.hasVpnInventoryExposed) {
             score -= PENALTY_SUPERAPP_VPN
+            breakdown["Видимость VPN"] = -PENALTY_SUPERAPP_VPN
             issues.add(
                 SecurityIssue(
                     id = "superapp_vpn_exposed",
@@ -176,6 +178,7 @@ object SecurityScoreEngine {
 
         if (input.hasStealthGeoTrackers) {
             score -= PENALTY_STEALTH_GEO
+            breakdown["Скрытая геолокация"] = -PENALTY_STEALTH_GEO
             issues.add(
                 SecurityIssue(
                     id = "stealth_geo_detected",
@@ -192,6 +195,7 @@ object SecurityScoreEngine {
         // Phase 12.2: Rogue or covert call forwarding active
         if (input.hasCallForwarding) {
             score -= PENALTY_CALL_FORWARDING
+            breakdown["Переадресация звонков"] = -PENALTY_CALL_FORWARDING
             issues.add(
                 SecurityIssue(
                     id = "call_forwarding_active",
@@ -208,6 +212,7 @@ object SecurityScoreEngine {
         // Phase 12.3: Active 2G cellular downgrade vulnerability (IMSI-Catcher exposure)
         if (input.hasActive2GConnection) {
             score -= PENALTY_2G_DOWNGRADE
+            breakdown["Радиоэфир 2G"] = -PENALTY_2G_DOWNGRADE
             issues.add(
                 SecurityIssue(
                     id = "cellular_2g_downgrade",
@@ -224,6 +229,7 @@ object SecurityScoreEngine {
         // Phase 13.6: Untrusted Apps with invasive telephony/audio/package permissions
         if (input.hasUntrustedAppThreats) {
             score -= PENALTY_UNTRUSTED_APPS
+            breakdown["Опасные приложения"] = -PENALTY_UNTRUSTED_APPS
             issues.add(
                 SecurityIssue(
                     id = "untrusted_app_threats",
@@ -253,19 +259,24 @@ object SecurityScoreEngine {
         }
 
         val finalScore = score.coerceIn(0, 100)
+        val hasCriticalIssue = issues.any { it.severity == SecurityIssueSeverity.CRITICAL }
 
         val (title, desc) = when {
+            finalScore < 50 -> Pair(
+                "Критический риск",
+                "Обнаружены серьезные бреши в безопасности! Устройство уязвимо к скрытой слежке и перехвату данных."
+            )
+            hasCriticalIssue -> Pair(
+                "Требуется защита",
+                "Обнаружены критические угрозы приватности! Устраните их в разделе диагностики."
+            )
             finalScore >= 80 -> Pair(
                 "Надежно защищен",
                 "Все ключевые рубежи обороны приватности активны. Устройство защищено от слежки и спама."
             )
-            finalScore >= 50 -> Pair(
+            else -> Pair(
                 "Требуется внимание",
                 "Обнаружены уязвимости, снижающие уровень приватности. Рекомендуется активировать защиту."
-            )
-            else -> Pair(
-                "Критический риск",
-                "Обнаружены серьезные бреши в безопасности! Устройство уязвимо к скрытой слежке и перехвату данных."
             )
         }
 

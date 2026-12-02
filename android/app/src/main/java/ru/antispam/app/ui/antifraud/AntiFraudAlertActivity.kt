@@ -1,12 +1,16 @@
 package ru.antispam.app.ui.antifraud
 
+import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.telecom.TelecomManager
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -20,11 +24,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -43,6 +49,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,6 +72,11 @@ class AntiFraudAlertActivity : ComponentActivity() {
         const val EXTRA_SENDER = "extra_sender"
     }
 
+    private var callerState by mutableStateOf("Неизвестный номер")
+    private var snippetState by mutableStateOf("")
+    private var senderState by mutableStateOf<String?>(null)
+    private var endCallFailedPromptState by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -81,18 +94,20 @@ class AntiFraudAlertActivity : ComponentActivity() {
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val caller = intent.getStringExtra(EXTRA_CALLER_NUMBER) ?: "Неизвестный номер"
-        val snippet = intent.getStringExtra(EXTRA_MESSAGE_SNIPPET) ?: ""
-        val sender = intent.getStringExtra(EXTRA_SENDER)
+        applyAlertIntent(intent)
 
         setContent {
             AntiFraudAlertScreen(
-                callerNumber = caller,
-                messageSnippet = snippet,
-                sender = sender,
+                callerNumber = callerState,
+                messageSnippet = snippetState,
+                sender = senderState,
+                endCallFailedPrompt = endCallFailedPromptState,
                 onEndCall = {
-                    endCurrentCall()
-                    finish()
+                    if (endCurrentCall()) {
+                        finish()
+                    } else {
+                        endCallFailedPromptState = true
+                    }
                 },
                 onDismiss = {
                     finish()
@@ -101,15 +116,34 @@ class AntiFraudAlertActivity : ComponentActivity() {
         }
     }
 
-    private fun endCurrentCall() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
-            try {
-                @Suppress("MissingPermission")
-                tm?.endCall()
-            } catch (e: Exception) {
-                // If permission missing, simply exit
-            }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        applyAlertIntent(intent)
+    }
+
+    private fun applyAlertIntent(intent: Intent?) {
+        callerState = intent?.getStringExtra(EXTRA_CALLER_NUMBER) ?: "Неизвестный номер"
+        snippetState = intent?.getStringExtra(EXTRA_MESSAGE_SNIPPET) ?: ""
+        senderState = intent?.getStringExtra(EXTRA_SENDER)
+        endCallFailedPromptState = false
+    }
+
+    private fun endCurrentCall(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        val hasPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ANSWER_PHONE_CALLS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) return false
+        val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager ?: return false
+        return try {
+            @Suppress("MissingPermission")
+            tm.endCall()
+        } catch (_: SecurityException) {
+            false
+        } catch (_: Exception) {
+            false
         }
     }
 }
@@ -119,6 +153,7 @@ fun AntiFraudAlertScreen(
     callerNumber: String,
     messageSnippet: String,
     sender: String?,
+    endCallFailedPrompt: Boolean = false,
     onEndCall: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -151,6 +186,7 @@ fun AntiFraudAlertScreen(
                         )
                     )
                 )
+                .systemBarsPadding()
                 .padding(24.dp)
         ) {
             Column(
@@ -172,7 +208,7 @@ fun AntiFraudAlertScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Warning,
-                        contentDescription = "Fraud Warning",
+                        contentDescription = "Предупреждение о мошенничестве",
                         tint = AppleRed,
                         modifier = Modifier.size(60.dp)
                     )
@@ -214,7 +250,7 @@ fun AntiFraudAlertScreen(
                         .padding(18.dp)
                 ) {
                     Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.Top) {
                             Text(
                                 text = "ЗВОНЯЩИЙ:",
                                 fontSize = 12.sp,
@@ -226,13 +262,14 @@ fun AntiFraudAlertScreen(
                                 text = formattedCaller,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = Color.White
+                                color = Color.White,
+                                modifier = Modifier.weight(1f)
                             )
                         }
 
                         if (!sender.isNullOrBlank()) {
                             Spacer(modifier = Modifier.height(8.dp))
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.Top) {
                                 Text(
                                     text = "ОТПРАВИТЕЛЬ КОДА:",
                                     fontSize = 12.sp,
@@ -244,7 +281,8 @@ fun AntiFraudAlertScreen(
                                     text = sender,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = Color.White
+                                    color = Color.White,
+                                    modifier = Modifier.weight(1f)
                                 )
                             }
                         }
@@ -289,12 +327,32 @@ fun AntiFraudAlertScreen(
 
                 Spacer(modifier = Modifier.height(30.dp))
 
+                if (endCallFailedPrompt) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF4A1800))
+                            .border(1.dp, Color(0xFFFFB300), RoundedCornerShape(12.dp))
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = "Не удалось завершить вызов автоматически (возможен звонок в мессенджере или нет системных прав). Немедленно положите трубку вручную!",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFFFE082),
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+                }
+
                 // End Call Primary Button
                 Button(
                     onClick = onEndCall,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp),
+                        .defaultMinSize(minHeight = 56.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = AppleRed),
                     shape = RoundedCornerShape(14.dp)
                 ) {
@@ -309,7 +367,8 @@ fun AntiFraudAlertScreen(
                         text = "ПОЛОЖИТЬ ТРУБКУ",
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White
+                        color = Color.White,
+                        textAlign = TextAlign.Center
                     )
                 }
 
@@ -320,7 +379,7 @@ fun AntiFraudAlertScreen(
                     onClick = onDismiss,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
+                        .defaultMinSize(minHeight = 48.dp),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.outlinedButtonColors(
                         contentColor = Color.White.copy(alpha = 0.7f)
@@ -335,7 +394,8 @@ fun AntiFraudAlertScreen(
                     Text(
                         text = "Я понял, закрыть окно",
                         fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center
                     )
                 }
             }

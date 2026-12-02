@@ -241,13 +241,18 @@ object SuperAppInspector {
     /**
      * Scans all installed packages that possess `android.permission.QUERY_ALL_PACKAGES`.
      */
-    fun scanPackagesWithQueryAll(context: Context): List<PackagePrivacyProfile> {
+    fun scanPackagesWithQueryAll(
+        context: Context,
+        installedVpnClients: List<String>? = null
+    ): List<PackagePrivacyProfile> {
         val pm = context.packageManager
         val myPackage = context.packageName
         val results = mutableListOf<PackagePrivacyProfile>()
 
-        val vpnClients = detectInstalledVpnClients(context)
+        val vpnClients = installedVpnClients ?: detectInstalledVpnClients(context)
         val hasVpnInstalled = vpnClients.isNotEmpty()
+
+        val trustedPackages = TrustedAppManager.getTrustedSuperApps(context)
 
         try {
             val installedPackages = pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)
@@ -263,6 +268,15 @@ object SuperAppInspector {
                     (appInfo.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
                 } else false
 
+                val (riskLevel, category, riskDesc) = classifyRisk(pkgName, requestedPerms, isSystem)
+                if (riskLevel == SuperAppRiskLevel.SAFE) continue
+
+                val isTrusted = trustedPackages.contains(pkgName.lowercase().trim())
+                if (isTrusted) continue
+
+                val isDeepSleeping = AppDormancyHelper.isAppInDeepSleep(context, pkgName)
+                if (isDeepSleeping) continue
+
                 val appName = if (appInfo != null) {
                     try {
                         pm.getApplicationLabel(appInfo).toString()
@@ -271,30 +285,6 @@ object SuperAppInspector {
                     }
                 } else pkgName
 
-                val (riskLevel, category, riskDesc) = classifyRisk(pkgName, requestedPerms, isSystem)
-                val isDeepSleeping = AppDormancyHelper.isAppInDeepSleep(context, pkgName)
-                val isTrusted = TrustedAppManager.isSuperAppTrusted(context, pkgName)
-
-                // Exclude safe system components, user-trusted apps, and deep-sleeping apps
-                if (riskLevel == SuperAppRiskLevel.SAFE || isTrusted || isDeepSleeping) {
-                    continue
-                }
-
-                val finalRiskLevel = when {
-                    isDeepSleeping -> SuperAppRiskLevel.SAFE
-                    isTrusted -> SuperAppRiskLevel.SAFE
-                    else -> riskLevel
-                }
-                val finalCategory = when {
-                    isDeepSleeping -> SuperAppCategory.REGULAR_APP
-                    isTrusted -> SuperAppCategory.REGULAR_APP
-                    else -> category
-                }
-                val finalDesc = when {
-                    isDeepSleeping -> "Приложение находится в глубоком сне (заморожено системой). Фоновое сканирование установленных приложений заблокировано."
-                    isTrusted -> "Приложение добавлено вами в доверенные. Исключено из угроз."
-                    else -> riskDesc
-                }
                 val capabilities = buildCapabilities(requestedPerms, hasVpnInstalled)
 
                 results.add(
@@ -303,12 +293,12 @@ object SuperAppInspector {
                         appName = appName,
                         isSystemApp = isSystem,
                         hasQueryAllPackages = true,
-                        riskLevel = finalRiskLevel,
-                        category = finalCategory,
-                        riskDescription = finalDesc,
+                        riskLevel = riskLevel,
+                        category = category,
+                        riskDescription = riskDesc,
                         detectedCapabilities = capabilities,
-                        isDeepSleeping = isDeepSleeping,
-                        isTrusted = isTrusted
+                        isDeepSleeping = false,
+                        isTrusted = false
                     )
                 )
             }
@@ -331,8 +321,8 @@ object SuperAppInspector {
      * in conjunction with installed VPN clients.
      */
     fun auditSuperApps(context: Context): SuperAppAuditSummary {
-        val apps = scanPackagesWithQueryAll(context)
         val vpns = detectInstalledVpnClients(context)
+        val apps = scanPackagesWithQueryAll(context, installedVpnClients = vpns)
         val critical = apps.count { it.riskLevel == SuperAppRiskLevel.CRITICAL && !it.isDeepSleeping }
         val high = apps.count { it.riskLevel == SuperAppRiskLevel.HIGH && !it.isDeepSleeping }
 

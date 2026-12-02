@@ -9,6 +9,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import ru.antispam.app.data.local.AppDatabase
 import ru.antispam.app.data.remote.NetworkModule
 import ru.antispam.app.data.remote.dto.FalsePositiveRequestDto
@@ -99,14 +100,16 @@ class PhoneStateReceiver : BroadcastReceiver() {
                         val pendingResult = goAsync()
                         CoroutineScope(Dispatchers.IO).launch {
                             try {
-                                val normalized = PhoneNormalizer.normalize(activeNumber)
-                                val isContact = ContactLookupHelper.isContact(
-                                    context.contentResolver,
-                                    activeNumber,
-                                    normalized
-                                )
-                                if (!isContact) {
-                                    ru.antispam.app.antifraud.AntiFraudCallSmsMonitor.startActiveCallMonitoring(activeNumber)
+                                withTimeoutOrNull(8_000L) {
+                                    val normalized = PhoneNormalizer.normalize(activeNumber)
+                                    val isContact = ContactLookupHelper.isContact(
+                                        context.contentResolver,
+                                        activeNumber,
+                                        normalized
+                                    )
+                                    if (!isContact) {
+                                        ru.antispam.app.antifraud.AntiFraudCallSmsMonitor.startActiveCallMonitoring(activeNumber)
+                                    }
                                 }
                             } finally {
                                 pendingResult.finish()
@@ -150,51 +153,53 @@ class PhoneStateReceiver : BroadcastReceiver() {
                     val pendingResult = goAsync()
                     CoroutineScope(Dispatchers.IO).launch {
                         try {
-                            var resolvedNumber = number
-                            var resolvedIncoming = wasIncoming
-                            var resolvedDuration = duration
+                            withTimeoutOrNull(8_000L) {
+                                var resolvedNumber = number
+                                var resolvedIncoming = wasIncoming
+                                var resolvedDuration = duration
 
-                            // Fallback for Android 10+ when EXTRA_INCOMING_NUMBER is omitted on outgoing/VoLTE calls
-                            if (resolvedNumber.isNullOrBlank()) {
-                                kotlinx.coroutines.delay(500L)
-                                val recent = resolveLatestRecentCall(context, offhookStartTime)
-                                if (recent != null) {
-                                    resolvedNumber = recent.first
-                                    resolvedIncoming = recent.second
-                                    if (resolvedDuration == 0) {
-                                        resolvedDuration = recent.third
+                                // Fallback for Android 10+ when EXTRA_INCOMING_NUMBER is omitted on outgoing/VoLTE calls
+                                if (resolvedNumber.isNullOrBlank()) {
+                                    kotlinx.coroutines.delay(500L)
+                                    val recent = resolveLatestRecentCall(context, offhookStartTime)
+                                    if (recent != null) {
+                                        resolvedNumber = recent.first
+                                        resolvedIncoming = recent.second
+                                        if (resolvedDuration == 0) {
+                                            resolvedDuration = recent.third
+                                        }
                                     }
                                 }
-                            }
 
-                            if (!resolvedNumber.isNullOrBlank() && !shouldSkipDuplicateIdle(resolvedNumber, System.currentTimeMillis())) {
-                                val db = AppDatabase.getInstance(context)
-                                val normalized = PhoneNormalizer.normalize(resolvedNumber)
-                                val wasBlockedAsSpam = if (resolvedIncoming && resolvedDuration == 0 && normalized != null) {
-                                    val recentBlocked = db.blockedCallRecordDao().getRecentBlockedCalls(limit = 20)
-                                    val nowMs = System.currentTimeMillis()
-                                    recentBlocked.any {
-                                        it.phoneNumber == normalized &&
-                                            kotlin.math.abs(nowMs - it.timestamp) <= 45_000L &&
-                                            it.blockReason !in NON_BLOCKED_AUDIT_REASONS
+                                if (!resolvedNumber.isNullOrBlank() && !shouldSkipDuplicateIdle(resolvedNumber, System.currentTimeMillis())) {
+                                    val db = AppDatabase.getInstance(context)
+                                    val normalized = PhoneNormalizer.normalize(resolvedNumber)
+                                    val wasBlockedAsSpam = if (resolvedIncoming && resolvedDuration == 0 && normalized != null) {
+                                        val recentBlocked = db.blockedCallRecordDao().getRecentBlockedCalls(limit = 20)
+                                        val nowMs = System.currentTimeMillis()
+                                        recentBlocked.any {
+                                            it.phoneNumber == normalized &&
+                                                kotlin.math.abs(nowMs - it.timestamp) <= 45_000L &&
+                                                it.blockReason !in NON_BLOCKED_AUDIT_REASONS
+                                        }
+                                    } else false
+
+                                    // Phase 5.4: Archive to Incognito Vault and scrub from public CallLog if enabled
+                                    ru.antispam.app.privacy.PrivateCallLogVaultManager.archiveAndScrubCall(
+                                        context = context,
+                                        rawNumber = resolvedNumber,
+                                        isIncoming = resolvedIncoming,
+                                        durationSeconds = resolvedDuration,
+                                        wasBlockedAsSpam = wasBlockedAsSpam
+                                    )
+
+                                    if (resolvedIncoming) {
+                                        Log.d(TAG, "Incoming call finished: $resolvedNumber (duration: $resolvedDuration s)")
+                                        checkAndTriggerPostCallSuspending(context, resolvedNumber, resolvedDuration)
+                                    } else {
+                                        Log.d(TAG, "Outgoing call finished: $resolvedNumber. Checking auto-amnesty...")
+                                        checkOutgoingCallAmnestySuspending(context, resolvedNumber)
                                     }
-                                } else false
-
-                                // Phase 5.4: Archive to Incognito Vault and scrub from public CallLog if enabled
-                                ru.antispam.app.privacy.PrivateCallLogVaultManager.archiveAndScrubCall(
-                                    context = context,
-                                    rawNumber = resolvedNumber,
-                                    isIncoming = resolvedIncoming,
-                                    durationSeconds = resolvedDuration,
-                                    wasBlockedAsSpam = wasBlockedAsSpam
-                                )
-
-                                if (resolvedIncoming) {
-                                    Log.d(TAG, "Incoming call finished: $resolvedNumber (duration: $resolvedDuration s)")
-                                    checkAndTriggerPostCallSuspending(context, resolvedNumber, resolvedDuration)
-                                } else {
-                                    Log.d(TAG, "Outgoing call finished: $resolvedNumber. Checking auto-amnesty...")
-                                    checkOutgoingCallAmnestySuspending(context, resolvedNumber)
                                 }
                             }
                         } finally {
@@ -243,17 +248,31 @@ class PhoneStateReceiver : BroadcastReceiver() {
     private fun hasRecentOutgoingCall(context: Context, rawNumber: String, normalized: Long): Boolean {
         val resolver = context.contentResolver
         val thirtyDaysAgo = System.currentTimeMillis() - (30L * 24 * 3600 * 1000)
+        val normStr = normalized.toString()
+        val tail7 = if (normStr.length >= 7) normStr.takeLast(7) else rawNumber.filter { it.isDigit() }.takeLast(7)
         return try {
+            val selection = if (tail7.length >= 4) {
+                "${CallLog.Calls.TYPE} = ? AND ${CallLog.Calls.DATE} >= ? AND ${CallLog.Calls.NUMBER} LIKE ?"
+            } else {
+                "${CallLog.Calls.TYPE} = ? AND ${CallLog.Calls.DATE} >= ?"
+            }
+            val args = if (tail7.length >= 4) {
+                arrayOf(CallLog.Calls.OUTGOING_TYPE.toString(), thirtyDaysAgo.toString(), "%$tail7%")
+            } else {
+                arrayOf(CallLog.Calls.OUTGOING_TYPE.toString(), thirtyDaysAgo.toString())
+            }
             val cursor = resolver.query(
                 CallLog.Calls.CONTENT_URI,
                 arrayOf(CallLog.Calls.NUMBER),
-                "${CallLog.Calls.TYPE} = ? AND ${CallLog.Calls.DATE} >= ?",
-                arrayOf(CallLog.Calls.OUTGOING_TYPE.toString(), thirtyDaysAgo.toString()),
-                null
+                selection,
+                args,
+                "${CallLog.Calls.DATE} DESC"
             )
             cursor?.use {
                 val numIdx = it.getColumnIndex(CallLog.Calls.NUMBER)
-                while (it.moveToNext()) {
+                var checked = 0
+                while (it.moveToNext() && checked < 200) {
+                    checked++
                     val num = it.getString(numIdx) ?: continue
                     val norm = PhoneNormalizer.normalize(num)
                     if (num == rawNumber || (norm != null && norm == normalized)) {
